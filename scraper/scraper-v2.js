@@ -230,6 +230,7 @@ async function main() {
     try { for (const r of JSON.parse(fs.readFileSync(prevFile, 'utf8'))) if (r.zpid) all.set(String(r.zpid), r); } catch {}
   }
   console.log(`\n=== Zillow v2 scrape: ${city}, ${state} === resumed with ${all.size} records`);
+  setStatus({ records: all.size, phase: 'resumed' });
   const started = Date.now();
 
   const browser = await launch(opts);
