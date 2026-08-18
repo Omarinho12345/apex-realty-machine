@@ -1,0 +1,22 @@
+{
+  "name": "apex-outreach-engine",
+  "version": "0.1.0",
+  "description": "Fully automatic cold-email engine for ApexRealtyScouts — Titan SMTP, 4 inboxes, 25/inbox/day, sequence Day 0/3/7/12, bounce watch, reply detection. $0 stack.",
+  "main": "index.js",
+  "scripts": {
+    "send": "node index.js send-due",
+    "watch": "node index.js watch",
+    "dry": "node index.js dry-run",
+    "import": "node index.js import-leads",
+    "test-send": "node index.js test-send"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "imapflow": "^1.0.0",
+    "nodemailer": "^6.9.0"
+  },
+  "license": "UNLICENSED",
+  "private": true
+}

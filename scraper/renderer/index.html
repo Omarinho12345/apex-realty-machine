@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'">
+  <title>Zillow Property Scraper</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="app-container">
+    <!-- Header -->
+    <header class="app-header">
+      <div class="logo">
+        <span class="logo-icon">🏠</span>
+        <h1>Zillow Property Scraper</h1>
+      </div>
+      <span class="version">v1.0.0</span>
+    </header>
+
+    <!-- Main Content -->
+    <main class="main-content">
+      <!-- Input Form -->
+      <section class="input-section">
+        <div class="form-group">
+          <label for="city-input">City</label>
+          <input 
+            type="text" 
+            id="city-input" 
+            placeholder="e.g. Cleveland, Dayton, Columbus"
+            autocomplete="off"
+          >
+        </div>
+        
+        <div class="form-group">
+          <label for="state-input">State</label>
+          <input 
+            type="text" 
+            id="state-input" 
+            placeholder="e.g. OH, TX, CA"
+            maxlength="2"
+            autocomplete="off"
+          >
+        </div>
+
+        <button id="start-btn" class="btn btn-primary">
+          <span class="btn-icon">▶</span>
+          Start Scraping
+        </button>
+      </section>
+
+      <!-- Status Section -->
+      <section class="status-section">
+        <div class="status-header">
+          <span class="status-label">Status</span>
+          <span id="status-text" class="status-text">Ready to start</span>
+        </div>
+        
+        <div class="progress-container">
+          <div class="progress-bar">
+            <div id="progress-fill" class="progress-fill" style="width: 0%"></div>
+          </div>
+          <span id="progress-percent" class="progress-percent">0%</span>
+        </div>
+
+        <div class="stats-row">
+          <div class="stat-item">
+            <span class="stat-value" id="properties-count">0</span>
+            <span class="stat-label">Properties Found</span>
+          </div>
+          <div class="stat-item">
+            <span class="stat-value" id="elapsed-time">0:00</span>
+            <span class="stat-label">Elapsed Time</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Results Section -->
+      <section class="results-section" id="results-section" style="display: none;">
+        <div class="results-header">
+          <h2>📁 Recent Results</h2>
+          <button id="refresh-files" class="btn btn-small">↻ Refresh</button>
+        </div>
+        
+        <div id="results-list" class="results-list">
+          <!-- Files will be listed here -->
+        </div>
+      </section>
+    </main>
+
+    <!-- Footer Actions -->
+    <footer class="app-footer">
+      <button id="open-folder-btn" class="btn btn-secondary">
+        📂 Open Results Folder
+      </button>
+    </footer>
+  </div>
+
+  <!-- Toast Notification -->
+  <div id="toast" class="toast hidden">
+    <span id="toast-message"></span>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

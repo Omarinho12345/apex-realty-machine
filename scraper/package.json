@@ -1,0 +1,81 @@
+{
+  "name": "zillow-property-scraper",
+  "version": "1.0.0",
+  "description": "Zillow Property Scraper - Desktop Application",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "scrape": "node scraper.js",
+    "scrape:batch": "node batch-scraper.js",
+    "build": "set CSC_IDENTITY_AUTO_DISCOVERY=false && electron-builder --dir",
+    "build:pkg": "pkg server.js --targets node18-win-x64 --output dist/ZillowScraper.exe --public"
+  },
+  "pkg": {
+    "assets": [
+      "renderer/**/*",
+      "scraper-core.js",
+      "node_modules/puppeteer-extra/**/*",
+      "node_modules/puppeteer-extra-plugin-stealth/**/*",
+      "node_modules/puppeteer-extra-plugin-anonymize-ua/**/*"
+    ],
+    "outputPath": "dist"
+  },
+  "author": "Zillow Scraper",
+  "license": "ISC",
+  "dependencies": {
+    "body-parser": "^2.2.1",
+    "cors": "^2.8.5",
+    "express": "^5.2.1",
+    "jsdom": "^29.1.1",
+    "open": "^11.0.0",
+    "pkg": "^5.8.1",
+    "puppeteer": "^24.32.1",
+    "puppeteer-extra": "^3.3.6",
+    "puppeteer-extra-plugin-anonymize-ua": "^2.4.6",
+    "puppeteer-extra-plugin-stealth": "^2.11.2"
+  },
+  "devDependencies": {
+    "electron": "^28.3.3",
+    "electron-builder": "^24.9.1",
+    "electron-packager": "^17.1.2"
+  },
+  "build": {
+    "appId": "com.zillow.scraper",
+    "productName": "Zillow Property Scraper",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "scraper-core.js",
+      "renderer/**/*",
+      "node_modules/**/*",
+      "!node_modules/puppeteer/.local-chromium"
+    ],
+    "extraResources": [
+      {
+        "from": "chromium",
+        "to": "chromium",
+        "filter": [
+          "**/*"
+        ]
+      }
+    ],
+    "win": {
+      "signAndEditExecutable": false,
+      "target": [
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "portable": {
+      "artifactName": "ZillowScraper-${version}.exe"
+    },
+    "asar": true
+  }
+}

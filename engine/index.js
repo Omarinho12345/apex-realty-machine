@@ -1,0 +1,195 @@
+#!/usr/bin/env node
+// apex-outreach-engine — CLI
+//   node index.js dry-run                  preview what would send today (no SMTP)
+//   node index.js send-due                 send due emails now (respects caps, staggers)
+//   node index.js watch                    one IMAP poll cycle (replies + bounces)
+//   node index.js import-leads <file.csv>  import + free-verify leads
+//   node index.js test-send <to> [inbox#]  send a test Email-1 to your own address
+const fs = require('fs');
+const path = require('path');
+const config = require('./lib/config');
+const state = require('./lib/state');
+const { verify } = require('./lib/verify');
+const { fill, SEQUENCE, DAYS } = require('./lib/templates');
+const sender = require('./lib/sender');
+const { pollAll } = require('./lib/watcher');
+const { alert } = require('./lib/notify');
+
+const cmd = process.argv[2];
+const arg = process.argv[3];
+
+function teaserFor(city) {
+  if (!city) return null;
+  const f = path.join(config.teasersDir, `${city.toLowerCase().replace(/[^a-z0-9]+/g, '-')}.json`);
+  try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return null; }
+}
+
+function varsFor(lead, teaser) {
+  return {
+    'First Name': lead.first,
+    'Company Name': lead.company,
+    'City': lead.city,
+    'Teaser List Price': teaser ? teaser.listPrice : '',
+    'Teaser ARV': teaser ? teaser.arv : '',
+    'Teaser Deviation': teaser ? teaser.deviation : '',
+    'Teaser Rehab': teaser ? teaser.rehab : '',
+    'Sender First Name': config.senderFirstName,
+  };
+}
+
+// --- dry-run ---------------------------------------------------------------
+async function dryRun() {
+  const db = state.load();
+  const due = Object.values(db.leads).filter((l) =>
+    !l.suppressed && typeof l.stage === 'number' && l.stage < SEQUENCE.length &&
+    (!l.nextAt || new Date(l.nextAt) <= new Date()));
+  const withTeaser = due.filter((l) => teaserFor(l.city));
+  const noTeaser = due.filter((l) => !teaserFor(l.city));
+  console.log(`Leads: ${Object.keys(db.leads).length} | suppressed: ${db.suppressed.length}`);
+  console.log(`Due today: ${due.length} | with teaser: ${withTeaser.length} | missing teaser (skipped): ${noTeaser.length}`);
+  for (const l of withTeaser.slice(0, 12)) {
+    const t = teaserFor(l.city);
+    const inbox = sender.pickInbox();
+    const cap = inbox ? sender.effectiveCap(inbox) : 0;
+    console.log(`  → ${l.email} (${l.city}) stage ${l.stage + 1}/${SEQUENCE.length} via ${inbox ? inbox.addr : 'NO CAPACITY'} (cap ${cap}) | ${t.listPrice} / ARV ${t.arv} / ${t.deviation}`);
+  }
+  if (withTeaser.length > 12) console.log(`  … and ${withTeaser.length - 12} more`);
+  const totals = {};
+  for (const i of config.inboxes) totals[i.addr] = `${sender.countFor(i)}/${sender.effectiveCap(i)}`;
+  console.log('Inbox usage today:', totals);
+}
+
+// --- send-due --------------------------------------------------------------
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function sendDue() {
+  const db = state.load();
+  const day = state.todayKey();
+  db.domainCounts[day] = db.domainCounts[day] || 0;
+  let sent = 0;
+  for (const l of Object.values(db.leads)) {
+    if (l.suppressed || typeof l.stage !== 'number' || l.stage >= SEQUENCE.length) continue;
+    if (l.nextAt && new Date(l.nextAt) > new Date()) continue;
+    const teaser = teaserFor(l.city);
+    if (!teaser) { console.log(`skip (no teaser): ${l.email}`); continue; }
+    const inbox = sender.pickInbox(day);
+    if (!inbox) { console.log('Daily caps reached — stopping.'); break; }
+    const tpl = SEQUENCE[l.stage];
+    const body = fill(tpl.body, varsFor(l, teaser));
+    const subject = fill(tpl.subject, varsFor(l, teaser));
+    try {
+      const messageId = await sender.sendMail(inbox, l.email, subject, body, { threadId: l.threadId });
+      l.threadId = messageId;
+      l.stage += 1;
+      l.sentAt = l.sentAt || [];
+      l.sentAt.push(new Date().toISOString());
+      l.nextAt = new Date(Date.now() + DAYS[Math.min(l.stage, DAYS.length - 1)] * 24 * 3600 * 1000).toISOString();
+      db.inboxCounts[day] = db.inboxCounts[day] || {};
+      db.inboxCounts[day][inbox.addr] = (db.inboxCounts[day][inbox.addr] || 0) + 1;
+      db.domainCounts[day] += 1;
+      console.log(`sent [${l.stage}/${SEQUENCE.length}] ${l.email} via ${inbox.addr}`);
+      sent++;
+      state.save();
+      await sleep(3000 + Math.random() * 360000); // stagger 3s–6min
+    } catch (e) {
+      console.error(`FAIL ${l.email}:`, e.message);
+      state.logEvent(`send fail ${l.email}: ${e.message}`);
+    }
+  }
+  await alert(`📤 Sent ${sent} email(s) today (${db.domainCounts[day]} total today).`);
+}
+
+// --- import-leads ----------------------------------------------------------
+function parseCsv(text) {
+  const rows = [];
+  for (const line of text.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    const cells = [];
+    let cur = '', inQ = false;
+    for (const ch of line) {
+      if (ch === '"') inQ = !inQ;
+      else if (ch === ',' && !inQ) { cells.push(cur); cur = ''; }
+      else cur += ch;
+    }
+    cells.push(cur);
+    rows.push(cells.map((c) => c.trim()));
+  }
+  return rows;
+}
+
+async function importLeads(file) {
+  const db = state.load();
+  const rows = parseCsv(fs.readFileSync(file, 'utf8'));
+  const header = rows[0].map((h) => h.toLowerCase());
+  const idx = (name) => header.indexOf(name);
+  const need = ['email'];
+  if (idx('email') === -1) { console.error('CSV must have an "email" column'); process.exit(1); }
+  const map = {
+    first: ['first name', 'firstname', 'first'],
+    company: ['company', 'company name'],
+    email: ['email'],
+    city: ['city', 'location'],
+    title: ['title', 'job title', 'position'],
+  };
+  const get = (row, names) => {
+    for (const n of names) {
+      const i = idx(n);
+      if (i !== -1 && row[i]) return row[i];
+    }
+    return '';
+  };
+  let imported = 0, rejected = 0;
+  const reasons = {};
+  for (const row of rows.slice(1)) {
+    if (!row[idx('email')]) continue;
+    const rec = {
+      first: get(row, map.first),
+      company: get(row, map.company),
+      email: get(row, map.email).toLowerCase(),
+      city: get(row, map.city),
+      title: get(row, map.title),
+      stage: 0, nextAt: new Date().toISOString(),
+    };
+    const v = await verify(rec.email);
+    if (!v.ok) { rejected++; reasons[v.reason] = (reasons[v.reason] || 0) + 1; continue; }
+    if (db.leads[rec.email]) { rejected++; reasons.duplicate = (reasons.duplicate || 0) + 1; continue; }
+    db.leads[rec.email] = rec;
+    imported++;
+  }
+  state.save();
+  console.log(`Imported ${imported} leads from ${file}`);
+  console.log('Rejected:', rejected, reasons);
+}
+
+// --- test-send -------------------------------------------------------------
+async function testSend(to, inboxIdx = 1) {
+  const inbox = config.inboxes[Number(inboxIdx) - 1] || config.inboxes[0];
+  const teaser = teaserFor('Dayton');
+  const lead = { first: 'Omar', company: 'ApexRealtyScouts', city: 'Dayton', email: to };
+  const body = fill(SEQUENCE[0].body, varsFor(lead, teaser));
+  const subject = fill(SEQUENCE[0].subject, varsFor(lead, teaser));
+  const id = await sender.sendMail(inbox, to, subject, body, { fromName: config.senderFirstName });
+  console.log(`Test email sent from ${inbox.addr} to ${to} — messageId ${id}`);
+}
+
+(async () => {
+  switch (cmd) {
+    case 'dry-run': await dryRun(); break;
+    case 'send-due': await sendDue(); break;
+    case 'watch': {
+      const r = await pollAll();
+      console.log('Poll results:', JSON.stringify(r));
+      break;
+    }
+    case 'import-leads':
+      if (!arg) { console.error('usage: node index.js import-leads <file.csv>'); process.exit(1); }
+      await importLeads(arg);
+      break;
+    case 'test-send':
+      if (!arg) { console.error('usage: node index.js test-send <to> [inbox#]'); process.exit(1); }
+      await testSend(arg, process.argv[4]);
+      break;
+    default:
+      console.log('usage: node index.js <dry-run|send-due|watch|import-leads <csv>|test-send <to> [inbox#]>');
+  }
+})().catch((e) => { console.error(e); process.exit(1); });
