@@ -217,24 +217,46 @@ async function main() {
 
   // Work queue with adaptive splitting: ranges reporting > SPLIT_AT results get
   // halved recursively so the 25-page API cap never truncates a big city.
-  const SPLIT_AT = 900, MAX_DEPTH = 4;
+  const SPLIT_AT = 900, MAX_DEPTH = 4, PAGES_BEFORE_COOLDOWN = 8;
   const queue = ranges.map(r => ({ ...r, depth: 0 }));
 
   while (queue.length) {
     const range = queue.shift();
     console.log(`\n--- range: $${range.min ?? 0} - ${range.max != null ? '$' + range.max : 'Any'} (depth ${range.depth}) ---`);
-    let emptyPages = 0, rangeNew = 0, zeroNewStreak = 0;
+    let emptyPages = 0, rangeNew = 0, zeroNewStreak = 0, pagesSinceCooldown = 0;
 
     for (let pn = 1; pn <= opts.maxPages; pn++) {
+      // Pace the API: after N pages, rest so Zillow's limiter doesn't trip (403).
+      if (pagesSinceCooldown >= PAGES_BEFORE_COOLDOWN) {
+        console.log(`  pacing — 45s cooldown after ${PAGES_BEFORE_COOLDOWN} pages`);
+        await sleep(45000);
+        pagesSinceCooldown = 0;
+      }
       let j = null;
+      let lastErr = '';
+      const tryFetch = async () => {
+        try { return await fetchPage(page, null, st.regionSelection, st.mapBounds, range, pn); }
+        catch (e) { lastErr = e.message; return null; }
+      };
       for (let attempt = 1; attempt <= RETRIES && !j; attempt++) {
-        try {
-          j = await fetchPage(page, null, st.regionSelection, st.mapBounds, range, pn);
-        } catch (e) {
-          if (attempt === RETRIES) console.log(`  page ${pn} failed after ${RETRIES}: ${e.message}`);
-          else { console.log(`  page ${pn} attempt ${attempt} failed — retrying`); await sleep(5000 * attempt); }
+        j = await tryFetch();
+        if (!j) {
+          if (attempt === RETRIES) console.log(`  page ${pn} failed after ${RETRIES}: ${lastErr}`);
+          else { console.log(`  page ${pn} attempt ${attempt} failed (${lastErr}) — retrying`); await sleep(5000 * attempt); }
         }
       }
+      // Rate-limit recovery: surface the page (captcha visible to the human), long cooldown, retry.
+      if (!j && /403/.test(lastErr)) {
+        console.log('  API 403 — rate limited. Surfacing page + 120s cooldown...');
+        await page.goto(`https://www.zillow.com/homes/${slug}-${state}_rb/`, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
+        await waitCaptcha(page);
+        await sleep(120000);
+        for (let attempt = 1; attempt <= 3 && !j; attempt++) {
+          j = await tryFetch();
+          if (!j) { console.log(`  post-cooldown attempt ${attempt} failed: ${lastErr}`); await sleep(20000); }
+        }
+      }
+      if (j) pagesSinceCooldown++;
       if (!j) break;
 
       const list = pickList(j);
@@ -249,7 +271,6 @@ async function main() {
         else all.set(String(rec.zpid), rec); // refresh existing with richer data
       }
       if (newOnPage === 0) zeroNewStreak++; else zeroNewStreak = 0;
-      got += list.length;
       const total = totalCount(j);
       console.log(`  page ${pn}: ${list.length} results (+${newOnPage} new) | total on site: ${total ?? '?'} | collected: ${all.size}`);
       saveAll();
