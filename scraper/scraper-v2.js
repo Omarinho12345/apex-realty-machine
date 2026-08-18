@@ -214,6 +214,17 @@ async function main() {
   STATUS = { city, state, records: 0, estimatedTotal: null, pct: null, currentRange: '', currentPage: 0, phase: 'starting', captchaNeeded: false, startedAt: new Date().toISOString() };
   STATUS_FILE = path.join(opts.out, `status_${slug}.json`);
 
+  // Single-instance lock: refuse to start if another scraper is already running for this city
+  // (two instances writing the same properties file corrupt/regress each other's data).
+  const LOCK = path.join(opts.out, `.lock_${slug}`);
+  if (fs.existsSync(LOCK)) {
+    const pid = parseInt(fs.readFileSync(LOCK, 'utf8'), 10);
+    try { process.kill(pid, 0); console.error(`FATAL: another scraper instance running (pid ${pid}) — exiting to protect data`); process.exit(1); }
+    catch { fs.unlinkSync(LOCK); }
+  }
+  fs.writeFileSync(LOCK, String(process.pid));
+  process.on('exit', () => { try { fs.unlinkSync(LOCK); } catch {} });
+
   const prevFile = path.join(opts.out, `properties_${slug}.json`);
   if (fs.existsSync(prevFile)) {
     try { for (const r of JSON.parse(fs.readFileSync(prevFile, 'utf8'))) if (r.zpid) all.set(String(r.zpid), r); } catch {}
@@ -306,10 +317,15 @@ async function main() {
       await sleep(800 + Math.random() * 1200);
 
       if (total != null && total > SPLIT_AT && range.depth < MAX_DEPTH && pn === 1) {
-        const mid = Math.floor(((range.max ?? total * 10) + (range.min ?? 0)) / 2);
-        queue.unshift({ min: range.min, max: mid, depth: range.depth + 1 }, { min: mid, max: range.max, depth: range.depth + 1 });
-        console.log(`  SPLIT → $${range.min}–${mid} and $${mid}–${range.max}`);
-        break;
+        // For open-ended ranges (max null) use an expanding cap (3x min, at least $2M)
+        // so splits never produce inverted bands (min > max).
+        const upper = range.max ?? Math.max(Math.ceil((range.min ?? 0) * 3), 2000000);
+        const mid = Math.floor((upper + (range.min ?? 0)) / 2);
+        if (mid > (range.min ?? 0)) {
+          queue.unshift({ min: range.min, max: mid, depth: range.depth + 1 }, { min: mid, max: range.max, depth: range.depth + 1 });
+          console.log(`  SPLIT → $${range.min}–${mid} and $${mid}–${range.max}`);
+          break;
+        }
       }
       if (total != null && rangeNew >= total) { console.log('  reached range total'); break; }
       if (total != null && pn >= Math.ceil(total / 40) + 2) break;
