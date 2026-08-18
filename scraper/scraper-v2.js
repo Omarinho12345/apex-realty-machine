@@ -245,12 +245,15 @@ async function main() {
           else { console.log(`  page ${pn} attempt ${attempt} failed (${lastErr}) — retrying`); await sleep(5000 * attempt); }
         }
       }
-      // Rate-limit recovery: surface the page (captcha visible to the human), long cooldown, retry.
-      if (!j && /403/.test(lastErr)) {
-        console.log('  API 403 — rate limited. Surfacing page + 120s cooldown...');
+      // Rate-limit recovery: surface the page (captcha visible to the human), long cooldown,
+      // then HARD-RESET the page context (fresh goto) so fetch() runs on a stable frame.
+      if (!j && /403|detached|frame/i.test(lastErr)) {
+        console.log(`  ${lastErr.includes('403') ? 'API 403 — rate limited' : 'page context broken'} — surfacing page + 120s cooldown...`);
         await page.goto(`https://www.zillow.com/homes/${slug}-${state}_rb/`, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
         await waitCaptcha(page);
         await sleep(120000);
+        await page.goto(`https://www.zillow.com/homes/${slug}-${state}_rb/`, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
+        await sleep(5000);
         for (let attempt = 1; attempt <= 3 && !j; attempt++) {
           j = await tryFetch();
           if (!j) { console.log(`  post-cooldown attempt ${attempt} failed: ${lastErr}`); await sleep(20000); }
