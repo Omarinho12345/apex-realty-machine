@@ -1,0 +1,12 @@
+{
+ "city": "Dayton",
+ "state": "OH",
+ "scrapedAt": "2026-08-18T10:50:11.298Z",
+ "count": 738,
+ "medianPrice": 149000,
+ "medianPricePerSqft": 109,
+ "avgBeds": 3.3,
+ "withZestimate": 408,
+ "withSqft": 665,
+ "newConstruction": 34
+}
