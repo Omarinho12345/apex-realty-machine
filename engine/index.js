@@ -3,12 +3,16 @@
 //   node index.js dry-run                  preview what would send today (no SMTP)
 //   node index.js send-due                 send due emails now (respects caps, staggers)
 //   node index.js watch                    one IMAP poll cycle (replies + bounces)
+//   node index.js watch-queue              poll + dump reply queue as JSON (reply-agent cron)
+//   node index.js drafts                   list reply drafts awaiting approval
+//   node index.js send-reply <draftFile>   send an approved reply draft (in-thread)
 //   node index.js import-leads <file.csv>  import + free-verify leads
 //   node index.js test-send <to> [inbox#]  send a test Email-1 to your own address
 const fs = require('fs');
 const path = require('path');
 const config = require('./lib/config');
 const state = require('./lib/state');
+const queue = require('./lib/queue');
 const { verify } = require('./lib/verify');
 const { fill, SEQUENCE, DAYS } = require('./lib/templates');
 const sender = require('./lib/sender');
@@ -181,6 +185,49 @@ async function testSend(to, inboxIdx = 1) {
   console.log(`Test email sent from ${inbox.addr} to ${to} — messageId ${id}`);
 }
 
+// --- reply agent commands ---------------------------------------------------
+// watch-queue: poll inboxes (Tier-0 rails run) + print the reply queue as JSON (for the cron agent).
+async function watchQueue() {
+  const r = await pollAll();
+  const q = queue.list();
+  console.log(JSON.stringify({ poll: r, queued: q.length, items: q }, null, 1));
+}
+// drafts: list reply drafts awaiting approval.
+function listDrafts() {
+  const dir = path.join(config.root, 'state', 'drafts');
+  if (!fs.existsSync(dir)) { console.log('no drafts dir'); return []; }
+  const out = [];
+  for (const f of fs.readdirSync(dir).filter((x) => x.endsWith('.json'))) {
+    try {
+      const d = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8'));
+      out.push({ file: f, status: d.status || 'pending', to: d.to, subject: d.subject, category: d.category, createdAt: d.createdAt });
+    } catch {}
+  }
+  out.sort((a, b) => (a.createdAt || '').localeCompare(b.createdAt || ''));
+  for (const d of out) console.log(`${d.status === 'sent' ? '✅' : '⏳'} ${d.file} | ${d.category} | to ${d.to} | ${d.subject}`);
+  return out;
+}
+// send-reply <draftFile>: send an approved draft in-thread from the original inbox.
+async function sendReplyDraft(draftFile) {
+  const dir = path.join(config.root, 'state', 'drafts');
+  const file = path.join(dir, draftFile.replace(/\.json$/, '') + '.json');
+  if (!fs.existsSync(file)) { console.error('draft not found:', file); process.exit(1); }
+  const draft = JSON.parse(fs.readFileSync(file, 'utf8'));
+  if (draft.status === 'sent') { console.error('draft already sent'); process.exit(1); }
+  const db = state.load();
+  const toLower = String(draft.to || '').toLowerCase();
+  if (db.suppressed.includes(toLower)) { console.error(`REFUSED: ${toLower} is suppressed (${db.leads[toLower] && db.leads[toLower].suppressReason || 'bounce/optout'})`); process.exit(1); }
+  const inbox = config.inboxes.find((i) => i.addr === draft.inbox) || config.inboxes[0];
+  const id = await sender.sendMail(inbox, draft.to, draft.subject, draft.body, { fromName: 'Johan', threadId: draft.threadId || undefined });
+  draft.status = 'sent';
+  draft.sentAt = new Date().toISOString();
+  draft.messageId = id;
+  fs.writeFileSync(file, JSON.stringify(draft, null, 1));
+  if (draft.queueId) queue.pop(draft.queueId); // remove from pending queue
+  if (db.leads[toLower]) { db.leads[toLower].stage = 'REPLIED_TO'; db.leads[toLower].repliedAt = new Date().toISOString(); state.save(); }
+  console.log(`✅ Reply sent from ${inbox.addr} to ${draft.to} — messageId ${id}`);
+}
+
 (async () => {
   switch (cmd) {
     case 'dry-run': await dryRun(); break;
@@ -190,6 +237,12 @@ async function testSend(to, inboxIdx = 1) {
       console.log('Poll results:', JSON.stringify(r));
       break;
     }
+    case 'watch-queue': await watchQueue(); break;
+    case 'drafts': listDrafts(); break;
+    case 'send-reply':
+      if (!arg) { console.error('usage: node index.js send-reply <draftFile>'); process.exit(1); }
+      await sendReplyDraft(arg);
+      break;
     case 'import-leads':
       if (!arg) { console.error('usage: node index.js import-leads <file.csv>'); process.exit(1); }
       await importLeads(arg);
@@ -199,6 +252,6 @@ async function testSend(to, inboxIdx = 1) {
       await testSend(arg, process.argv[4]);
       break;
     default:
-      console.log('usage: node index.js <dry-run|send-due|watch|import-leads <csv>|test-send <to> [inbox#]>');
+      console.log('usage: node index.js <dry-run|send-due|watch|watch-queue|drafts|send-reply <draft>|import-leads <csv>|test-send <to> [inbox#]>');
   }
 })().catch((e) => { console.error(e); process.exit(1); });

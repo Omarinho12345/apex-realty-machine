@@ -1,19 +1,73 @@
-// lib/watcher.js — IMAP poll: detect human replies ("send it") and bounces (NDRs),
-// auto-suppress bounced addresses, count per-domain bounce rate.
+// lib/watcher.js — IMAP poll: classify inbound mail and route it.
+//
+// TIER 0 rails (pure code, never LLM — instant, mechanical, non-negotiable):
+//   bounce   → suppress victim, count per-domain, alert
+//   legal    → suppress lead, alert escalate (never reply)
+//   optout   → suppress lead, one-line confirmation if civil, alert
+//   ooo      → ignore silently (out-of-office is NOT engagement)
+//   referral → queue as escalation candidate (auto-responder names another contact)
+// Everything else → reply queue for the LLM reply agent (cron, approval mode).
 const { ImapFlow } = require('imapflow');
 const config = require('./config');
 const state = require('./state');
+const queue = require('./queue');
+const sender = require('./sender');
 const { alert } = require('./notify');
 
 const BOUNCE_FROM = /(mailer-daemon|postmaster|mail delivery system)/i;
 const BOUNCE_SUBJECT = /(undeliverable|delivery (status )?notification|failure notice|returned mail|mail delivery failed|non[- ]delivery)/i;
 const BOUNCE_BODY = /(550\s+5\.1\.1|554\s+5\.4\.7|final-recipient:|diagnostic-code:|permanent failure|recipient address rejected)/i;
 
+const OPTOUT_RE = /\b(unsubscribe|opt[- ]?out|remove me|take me off|stop (sending|emailing|contacting)|don'?t (contact|email) me|no more (emails|contact))\b/i;
+const OOO_RE = /\b(out of office|auto[- ]?reply|automatic reply|vacation|away from|on (holiday|leave)|currently unavailable|will be back|returning (on|the))\b/i;
+const LEGAL_RE = /\b(legal action|can[- ]?spam|canspam|gdpr|attorney|lawyer|sue(ing)?|solicitor|spam complaint|registrar)\b/i;
+const REFERRAL_RE = /(for|please|reach|contact|email).{0,60}@[a-z0-9.-]+\.[a-z]{2,}/i;
+const FOREIGN_EMAIL_RE = /[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/i;
+const CIVIL_RE = /\b(thanks|thank you|appreciate|please|sorry|kind regards)\b/i;
+const SEND_IT_RE = /\b(send it|send it over|yes|sure|interested|go ahead)\b/i;
+
+function classify({ from, subject, source }) {
+  if (BOUNCE_FROM.test(from) || BOUNCE_SUBJECT.test(subject) || BOUNCE_BODY.test(source)) return 'bounce';
+  const text = String(subject + ' ' + source).slice(0, 3000);
+  if (LEGAL_RE.test(text)) return 'legal';
+  if (OPTOUT_RE.test(text)) return 'optout';
+  if (OOO_RE.test(text)) return 'ooo';
+  if (REFERRAL_RE.test(text) && FOREIGN_EMAIL_RE.test(source)) return 'referral';
+  return 'reply';
+}
+
 function extractRecipient(text) {
   const m = text.match(/Final-Recipient:\s*rfc822;\s*([^\s;]+)/i)
     || text.match(/X-Failed-Recipients:\s*([^\s;]+)/i)
     || text.match(/To:\s*<([^>]+@[^>]+)>/i);
   return m ? m[1].toLowerCase() : null;
+}
+
+// Plain-text snippet for the LLM: headers stripped, quoted history stripped.
+function snippetOf(source, len = 400) {
+  const lines = String(source || '').split(/\r?\n/);
+  let i = 0;
+  while (i < lines.length && !/^\s*$/.test(lines[i])) i++; // skip headers
+  const body = [];
+  for (; i < lines.length; i++) {
+    const ln = lines[i];
+    if (/^>/.test(ln) || /^On .+ wrote:$/i.test(ln) || /^_{3,}|^-{3,}/.test(ln)) break;
+    body.push(ln.trim());
+  }
+  return body.join(' ').replace(/\s+/g, ' ').trim().slice(0, len);
+}
+
+function suppressLead(email, reason) {
+  const db = state.load();
+  const e = String(email || '').toLowerCase();
+  if (!e) return;
+  if (db.leads[e]) {
+    db.leads[e].suppressed = true;
+    db.leads[e].suppressReason = reason;
+    db.leads[e].suppressedAt = new Date().toISOString();
+  }
+  if (!db.suppressed.includes(e)) db.suppressed.push(e);
+  state.save();
 }
 
 async function pollInbox(inbox) {
@@ -24,12 +78,11 @@ async function pollInbox(inbox) {
     auth: { user: inbox.addr, pass: inbox.pass },
     logger: false,
   });
-  const found = { replies: [], bounces: [] };
+  const found = { replies: [], bounces: [], optouts: 0, ooos: 0, legals: 0, referrals: 0 };
   try {
     await client.connect();
     const lock = await client.getMailboxLock('INBOX');
     try {
-      // Unseen mail from the last 14 days
       const since = new Date(Date.now() - 14 * 24 * 3600 * 1000);
       for await (const msg of client.fetch({ seen: false, since }, { envelope: true, source: true })) {
         let source = '';
@@ -38,17 +91,65 @@ async function pollInbox(inbox) {
         const from = ((env.from || [])[0] || {}).address || '';
         const subject = env.subject || '';
         const ourAddrs = config.inboxes.map((i) => i.addr.toLowerCase());
-        const isBounce = BOUNCE_FROM.test(from) || BOUNCE_SUBJECT.test(subject) || BOUNCE_BODY.test(source);
         const isOurOwn = ourAddrs.includes(from.toLowerCase());
+        if (isOurOwn) { await client.messageFlagsAdd(msg.uid, ['\\Seen'], { uid: true }).catch(() => {}); continue; }
 
-        if (isBounce && !isOurOwn) {
+        const kind = classify({ from, subject, source });
+        const leadEmail = from.toLowerCase();
+        const db = state.load();
+        const lead = Object.values(db.leads).find((l) => l.email === leadEmail);
+
+        if (kind === 'bounce') {
           const victim = extractRecipient(source + ' ' + subject) || '';
           found.bounces.push({ from: inbox.addr, victim, subject: subject.slice(0, 80) });
-        } else if (!isBounce && !isOurOwn && /^re:/i.test(subject)) {
-          const bodyText = (source.match(/^([\s\S]*?)(?=\r?\n--|$)/) || [''])[0].slice(0, 400);
-          found.replies.push({ inbox: inbox.addr, from, subject, snippet: bodyText.replace(/\s+/g, ' ').slice(0, 300) });
+          if (victim) suppressLead(victim, 'bounce');
+          db.bounces[state.todayKey()] = db.bounces[state.todayKey()] || { total: 0 };
+          db.bounces[state.todayKey()].total = (db.bounces[state.todayKey()].total || 0) + 1;
+          const domain = victim.split('@')[1] || 'unknown';
+          db.bounces[state.todayKey()][domain] = (db.bounces[state.todayKey()][domain] || 0) + 1;
+          state.save();
+          await alert(`💥 BOUNCE (${inbox.addr}): ${victim || 'unknown'} — suppressed. Day bounce count: ${db.bounces[state.todayKey()].total}`);
+        } else if (kind === 'legal') {
+          found.legals++;
+          suppressLead(leadEmail, 'legal');
+          await alert(`⚖️ LEGAL/ANGER from ${leadEmail} — suppressed, NO reply. Subject: ${subject.slice(0, 80)}`);
+        } else if (kind === 'optout') {
+          found.optouts++;
+          suppressLead(leadEmail, 'optout');
+          const civil = CIVIL_RE.test(String(subject + ' ' + source).slice(0, 800));
+          if (civil) {
+            try {
+              await sender.sendMail(inbox, from, subject.replace(/^re:\s*/i, 'Re: '), 'Done — you won\'t hear from us again.\n\nJohan', { fromName: 'Johan', threadId: env.messageId || undefined });
+            } catch (e) { console.error(`[watcher] optout confirm failed (${inbox.addr}):`, e.message); }
+          }
+          await alert(`🚫 OPTOUT from ${leadEmail} — suppressed${civil ? ' + confirmation sent' : ''}. Subject: ${subject.slice(0, 80)}`);
+        } else if (kind === 'ooo') {
+          found.ooos++; // not engagement — ignore, no alert
+        } else if (kind === 'referral') {
+          found.referrals++;
+          queue.push({
+            id: `${inbox.addr}:${msg.uid}`, inbox: inbox.addr, from: leadEmail, subject,
+            snippet: snippetOf(source, 1200), date: env.date || new Date().toISOString(),
+            threadId: env.messageId || null, category: 'referral', isSendIt: false,
+            leadEmail,
+            lead: lead ? { first: lead.first, company: lead.company, city: lead.city, title: lead.title } : null,
+          });
+          await alert(`📬 REFERRAL from ${leadEmail} — names another contact. Subject: ${subject.slice(0, 80)}`);
+        } else {
+          const snip = snippetOf(source, 1200);
+          const isSendIt = SEND_IT_RE.test(snip);
+          found.replies.push({ inbox: inbox.addr, from: leadEmail, subject, snippet: snip.slice(0, 300) });
+          if (lead) { lead.stage = 'REPLIED'; lead.repliedAt = new Date().toISOString(); }
+          queue.push({
+            id: `${inbox.addr}:${msg.uid}`, inbox: inbox.addr, from: leadEmail, subject,
+            snippet: snip, date: env.date || new Date().toISOString(),
+            threadId: env.messageId || null, category: isSendIt ? 'sendit' : 'other', isSendIt,
+            leadEmail,
+            lead: lead ? { first: lead.first, company: lead.company, city: lead.city, title: lead.title } : null,
+          });
+          state.save();
+          await alert(`📬 REPLY from ${lead ? lead.first + ' ' + (lead.company || '') : leadEmail}${isSendIt ? ' — "SEND IT" 🎯' : ''}\nSubject: ${subject}\nSnippet: ${snip.slice(0, 300)}`);
         }
-        // Mark processed as seen so we don't re-fire alerts
         await client.messageFlagsAdd(msg.uid, ['\\Seen'], { uid: true }).catch(() => {});
       }
     } finally {
@@ -63,36 +164,11 @@ async function pollInbox(inbox) {
 }
 
 async function pollAll() {
-  const db = state.load();
-  const day = state.todayKey();
   const results = [];
   for (const inbox of config.inboxes) {
-    const r = await pollInbox(inbox);
-    for (const b of r.bounces) {
-      if (b.victim) {
-        if (db.leads[b.victim]) {
-          db.leads[b.victim].suppressed = true;
-          db.leads[b.victim].bounceCount = (db.leads[b.victim].bounceCount || 0) + 1;
-        }
-        if (!db.suppressed.includes(b.victim)) db.suppressed.push(b.victim);
-      }
-      db.bounces[day] = db.bounces[day] || { total: 0 };
-      db.bounces[day].total = (db.bounces[day].total || 0) + 1;
-      const domain = b.victim.split('@')[1] || 'unknown';
-      db.bounces[day][domain] = (db.bounces[day][domain] || 0) + 1;
-      await alert(`💥 BOUNCE (${inbox.addr}): ${b.victim || 'unknown'} — suppressed. Day bounce count: ${db.bounces[day].total}`);
-    }
-    for (const r of r.replies) {
-      const lead = Object.values(db.leads).find((l) => l.email === r.from.toLowerCase());
-      const who = lead ? lead.first + ' ' + (lead.company || '') : r.from;
-      if (lead) { lead.stage = 'REPLIED'; lead.repliedAt = new Date().toISOString(); }
-      const isSendIt = /\bsend it\b/i.test(r.snippet);
-      await alert(`📬 REPLY from ${who} (${r.from})${isSendIt ? ' — "SEND IT" 🎯' : ''}\nSubject: ${r.subject}\nSnippet: ${r.snippet}`);
-    }
-    results.push({ inbox: inbox.addr, replies: r.replies.length, bounces: r.bounces.length });
+    results.push({ inbox: inbox.addr, ...(await pollInbox(inbox)) });
   }
-  state.save();
   return results;
 }
 
-module.exports = { pollAll };
+module.exports = { pollAll, classify, snippetOf };
