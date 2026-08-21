@@ -157,8 +157,18 @@ async function main() {
   try {
     await page.goto(target, { waitUntil: 'domcontentloaded', timeout: 90000 });
     await sleep(4000);
-    const denied = await page.evaluate(() => document.title.includes('denied')).catch(() => false);
-    if (denied) { console.error('BLOCKED by Zillow — wait for cooldown (or solve captcha in the window) and retry'); await browser.close(); process.exit(2); }
+    // If blocked, WAIT for the human to solve the captcha (visible window) — don't bail instantly.
+    const isDenied = () => page.evaluate(() => document.title.includes('denied')).catch(() => true);
+    if (await isDenied()) {
+      console.log('Zillow block detected — 🧩 solve the captcha in the Chrome window (waiting up to 5 min)...');
+      for (let i = 0; i < 150; i++) {
+        await sleep(2000);
+        if (!(await isDenied())) { console.log('  captcha cleared — continuing'); break; }
+      }
+      if (await isDenied()) { console.error('still blocked after 5 min — retry later'); await browser.close(); process.exit(2); }
+      await page.goto(target, { waitUntil: 'domcontentloaded', timeout: 90000 }); // fresh load past the challenge
+      await sleep(4000);
+    }
 
     const ssr = await page.evaluate(() => {
       const el = document.getElementById('__NEXT_DATA__');
