@@ -58,10 +58,11 @@ function qaGate(rec, prose, html, pdfInfo) {
     if (rec[k] == null) errors.push(`missing required field: ${k}`);
   }
   if (/None|null|undefined/i.test(textOnly)) errors.push('null/None leaked into output');
-  // 6b. comps credibility: every comp MUST be a provable sale (sold date present), else block
+  // 6b. comps credibility: every comp MUST be a provable sale (sold date or Zillow's RECENTLY_SOLD flag)
   if (Array.isArray(rec.comps) && rec.comps.length) {
     for (const c of rec.comps) {
-      if (!c.soldDate) errors.push(`comp missing sold date (active listing leaked): ${c.street}`);
+      const soldProof = c.soldDate || c.statusType === 'RECENTLY_SOLD' || /sold/i.test(c.statusText || '');
+      if (!soldProof) errors.push(`comp not a provable sale (active listing leaked): ${c.street}`);
       if (!c.ppsf || !c.price) errors.push(`comp missing price/ppsf: ${c.street}`);
     }
   }
