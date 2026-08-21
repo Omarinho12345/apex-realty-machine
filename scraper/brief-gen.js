@@ -58,6 +58,13 @@ function qaGate(rec, prose, html, pdfInfo) {
     if (rec[k] == null) errors.push(`missing required field: ${k}`);
   }
   if (/None|null|undefined/i.test(textOnly)) errors.push('null/None leaked into output');
+  // 6b. comps credibility: every comp MUST be a provable sale (sold date present), else block
+  if (Array.isArray(rec.comps) && rec.comps.length) {
+    for (const c of rec.comps) {
+      if (!c.soldDate) errors.push(`comp missing sold date (active listing leaked): ${c.street}`);
+      if (!c.ppsf || !c.price) errors.push(`comp missing price/ppsf: ${c.street}`);
+    }
+  }
   // 7. file check (spec §9.1): 4-6 pages, no grossly underfull pages
   if (pdfInfo) {
     if (pdfInfo.pages < 4 || pdfInfo.pages > 6) errors.push(`page count ${pdfInfo.pages} outside 4-6`);
@@ -183,7 +190,7 @@ function buildHtml(rec, prose, lead) {
       <tr><th>List Price</th><td>${fmt(rec.price)}</td></tr>
       <tr><td>Prior Price</td><td>${rec.priorPrice ? fmt(rec.priorPrice) + (rec.priorPriceDate ? ' (' + rec.priorPriceDate + ')' : '') : 'No reduction'}</td></tr>
       <tr><td>$/Sqft</td><td>${ppsf ? '$' + ppsf : '—'}</td></tr>
-      <tr><td>Tax Rate / Annual Taxes</td><td>${rec.propertyTaxRatePct ? rec.propertyTaxRatePct + '%' : '—'}${rec.annualTaxEstimate ? ' / ' + fmt(rec.annualTaxEstimate) : ''}</td></tr>
+      <tr><td>Tax Rate</td><td>${rec.propertyTaxRatePct ? rec.propertyTaxRatePct + '%' : '—'}${rec.annualTax ? ' · ' + fmt(rec.annualTax) + '/yr (public record)' : ''}</td></tr>
       <tr><td>Days on Market</td><td>${dom}</td></tr>
       <tr><td>Zillow Listing</td><td><a href="https://www.zillow.com${rec.url}">zillow.com${rec.url}</a></td></tr>
     </table>
@@ -198,8 +205,8 @@ function buildHtml(rec, prose, lead) {
   <div class="keep"><h3>Why it trades at a discount</h3>${prose?.discountWhy || '—'}</div>
   <div class="keep"><h3>Why that is opportunity</h3>${prose?.discountOpp || '—'}</div>
   <div class="cards">
-    <div class="card"><h3>Fix &amp; Flip</h3>ARV ${fmt(arvLow)}–${fmt(arvHigh)} (Zestimate ±10%)<br/>Rehab est. ${fmt(rehab)} (model heuristic)<br/>Gross spread ${fmt(rec.grossSpread ?? Math.max(0, (rec.zestimate || 0) - (rec.price || 0) - (rehab || 0)))}</div>
-    <div class="card"><h3>Rental</h3>Rent est. ${fmt(rec.rentZestimate)}/mo<br/>Annual tax est. ${fmt(rec.annualTaxEstimate)}<br/>Yield ≈ ${rec.rentZestimate ? (rec.rentZestimate * 12 / rec.price * 100).toFixed(1) + '%' : '—'} (gross)</div>
+    <div class="card"><h3>Fix &amp; Flip</h3>Zestimate reference range ${fmt(arvLow)}–${fmt(arvHigh)} (not an ARV)<br/>Rehab: placeholder ${fmt(rehab)} — contractor bid required<br/>Equity cushion ${rec.gapToZestimate != null ? fmt(rec.gapToZestimate) : '—'}</div>
+    <div class="card"><h3>Rental</h3>Rent est. ${fmt(rec.rentZestimate)}/mo<br/>Tax rate ${rec.propertyTaxRatePct ? rec.propertyTaxRatePct + '%' : '—'}${rec.annualTax ? ' · taxes ' + fmt(rec.annualTax) : ''}<br/>Yield ≈ ${rec.rentZestimate ? (rec.rentZestimate * 12 / rec.price * 100).toFixed(1) + '%' : '—'} (gross)</div>
     <div class="card"><h3>Buy &amp; Hold</h3>Discount to Zestimate ${discountPct != null ? discountPct + '%' : '—'}<br/>Equity cushion ${rec.gapToZestimate != null ? fmt(rec.gapToZestimate) : '—'}</div>
   </div>
   <p class="muted" style="font-size:9.5pt">Scenario figures are code-derived model estimates from Zillow data — not appraisals. Full diligence required.</p>

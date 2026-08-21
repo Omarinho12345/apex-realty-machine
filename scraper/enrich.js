@@ -53,7 +53,28 @@ function extractFromSSR(nextData) {
   }
   if (!photoUrls.length && typeof prop.hiResImageLink === 'string') photoUrls.push(prop.hiResImageLink);
 
+  // best-effort flood/climate risk extraction (Zillow surfaces FEMA zones on some pages)
+  let floodZone = null, climateNote = null;
+  const hunt = (o, depth) => {
+    if (!o || typeof o !== 'object' || depth > 4) return;
+    for (const k of Object.keys(o)) {
+      const kl = k.toLowerCase();
+      if (/flood|fema/i.test(kl)) {
+        const v = typeof o[k] === 'string' || typeof o[k] === 'number' ? o[k] : null;
+        if (v && !floodZone) floodZone = String(v);
+      }
+      if (/climate|environmental/i.test(kl) && !climateNote) {
+        const v = o[k];
+        if (typeof v === 'string' && v.length < 200) climateNote = v;
+      }
+      if (typeof o[k] === 'object') hunt(o[k], depth + 1);
+    }
+  };
+  hunt(prop, 0);
+
   return {
+    floodZone,
+    climateNote,
     zpid: prop.zpid,
     url: prop.hdpUrl || null,
     street: prop.streetAddress || null,
@@ -88,7 +109,7 @@ function extractFromSSR(nextData) {
     lastSoldPrice: prop.lastSoldPrice ?? null,
     lastSoldDate: prop.dateSoldString ?? null,
     propertyTaxRatePct: prop.propertyTaxRate ?? null,
-    annualTaxEstimate: prop.propertyTaxRate && prop.price ? Math.round(prop.price * prop.propertyTaxRate / 100) : null,
+    annualTax: prop.taxHistory?.at(-1)?.taxes ?? null,   // real public-record taxes when the page provides them
     monthlyHoaFee: prop.monthlyHoaFee ?? null,
     mlsId: prop.mlsid ?? null,
     listingProvider: prop.listingProvider ?? null,
@@ -102,20 +123,23 @@ function extractFromSSR(nextData) {
 }
 
 // ---- sold comps via the search API (run inside the page session) ----
-async function fetchSoldComps(page, zip, ppsf) {
-  const res = await page.evaluate(async (zipCode, targetPpsf) => {
+// STRICT: real sold comps only — tight bounds around the subject, sold status filter,
+// and every comp MUST carry a sold date (absence = active listing = reject the whole set).
+async function fetchSoldComps(page, zip, lat, lng, ppsf) {
+  const res = await page.evaluate(async (subjectLat, subjectLng, targetPpsf) => {
+    const D = 0.045; // ~3 miles box
     const body = {
       searchQueryState: {
         pagination: { currentPage: 1 }, isMapVisible: true,
-        mapBounds: { west: -98.5, east: -97.0, south: 29.8, north: 30.8 },
-        regionSelection: [{ regionId: Number(zipCode), regionType: 11 }],
+        mapBounds: { west: subjectLng - D, east: subjectLng + D, south: subjectLat - D, north: subjectLat + D },
+        regionSelection: null,
         filterState: {
           sortSelection: { value: 'globalrelevanceex' },
-          isAllHomes: { value: true }, soldInLast: { value: '1y' },
+          isAllHomes: { value: true }, status: { value: 'recentlySold' }, soldInLast: { value: '1y' },
         },
         isListVisible: true,
       },
-      wants: { cat1: ['listResults'] }, requestId: 9, isDebugRequest: false,
+      wants: { cat1: ['listResults'] }, requestId: 23, isDebugRequest: false,
     };
     const r = await fetch('/async-create-search-page-state', {
       method: 'PUT', credentials: 'include', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
@@ -124,18 +148,28 @@ async function fetchSoldComps(page, zip, ppsf) {
     const j = await r.json();
     const list = j?.cat1?.searchResults?.listResults || [];
     return list.map(x => ({
-      street: x.addressStreet, zip: x.addressZipcode,
+      street: x.addressStreet, city: x.addressCity, zip: x.addressZipcode,
       price: x.unformattedPrice ?? x.price, beds: x.beds, baths: x.baths,
       area: x.area, ppsf: x.pricePerSquareFoot ?? (x.area ? Math.round((x.unformattedPrice ?? 0) / x.area) : null),
-      soldDate: x.soldDate ?? x.dateSoldString ?? null,
-      url: x.detailUrl, lat: x.latLong?.latitude, lng: x.latLong?.longitude,
+      soldDate: x.soldDate ?? x.dateSoldString ?? x.dateSold ?? null,
+      lat: x.latLong?.latitude, lng: x.latLong?.longitude,
     }));
-  }, zip, ppsf);
+  }, lat, lng, ppsf);
   if (res.err) return { err: res.err };
-  const comps = res.filter(c => c.price && c.price > 0 && c.area && c.area > 0);
-  // nearest by $/sqft difference, then size proximity
-  comps.sort((a, b) => (Math.abs(a.ppsf - ppsf) - Math.abs(b.ppsf - ppsf)) || (Math.abs(a.area - (a.area || 0)) - Math.abs(b.area - (b.area || 0))));
-  return { comps: comps.slice(0, 5) };
+
+  // VALIDATION — reject anything that isn't a provable recent sale near the subject
+  const miles = (a, b) => { // haversine
+    if (a == null || b == null) return null;
+    const R = 3958.8, dLat = (b[0] - a[0]) * Math.PI / 180, dLng = (b[1] - a[1]) * Math.PI / 180;
+    const s = Math.sin(dLat / 2) ** 2 + Math.cos(a[0] * Math.PI / 180) * Math.cos(b[0] * Math.PI / 180) * Math.sin(dLng / 2) ** 2;
+    return 2 * R * Math.asin(Math.sqrt(s));
+  };
+  const valid = res.filter(c =>
+    c.soldDate && c.price && c.price > 0 && c.area && c.area > 0 && c.ppsf &&
+    (c.lat == null || miles([lat, lng], [c.lat, c.lng]) == null || miles([lat, lng], [c.lat, c.lng]) <= 10));
+  if (!valid.length) return { err: 'no validated sold comps (missing sold dates or none within 10mi)' };
+  valid.sort((a, b) => (Math.abs(a.ppsf - ppsf) - Math.abs(b.ppsf - ppsf)) || (Math.abs(a.area - (a.area || 0)) - Math.abs(b.area - (b.area || 0))));
+  return { comps: valid.slice(0, 5) };
 }
 
 async function main() {
@@ -188,8 +222,8 @@ async function main() {
     const rec = extractFromSSR(ssr);
     if (!rec) { console.error('could not extract property data from page'); await browser.close(); process.exit(1); }
 
-    // sold comps
-    const sold = await fetchSoldComps(page, rec.zip, rec.pricePerSqft);
+    // sold comps (strict: real recent sales near the subject only)
+    const sold = await fetchSoldComps(page, rec.zip, rec.latitude, rec.longitude, rec.pricePerSqft);
     rec.comps = sold.comps || [];
     if (sold.err) console.log('  comps note:', sold.err);
 
