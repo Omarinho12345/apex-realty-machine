@@ -100,7 +100,7 @@ async function fetchSoldComps(page, zip, ppsf) {
         regionSelection: [{ regionId: Number(zipCode), regionType: 11 }],
         filterState: {
           sortSelection: { value: 'globalrelevanceex' },
-          isAllHomes: { value: true }, rs: { value: true }, soldInLast: { value: '1y' },
+          isAllHomes: { value: true }, soldInLast: { value: '1y' },
         },
         isListVisible: true,
       },
