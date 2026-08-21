@@ -1,0 +1,216 @@
+#!/usr/bin/env node
+// enrich.js — property enrichment for the brief pipeline: detail-page data + real sold comps.
+//   node enrich.js <zpid|url> [--out DIR] [--photos DIR] [--headless]
+//   node enrich.js --from properties_<CITY>_<ST>.json <street-substring>
+//
+// Extracts from the homedetails SSR payload: resoFacts (year built, parking...),
+// zestimate/rent, price change (prior price), last sold, taxes, HOA, description,
+// photos, interest signals. Then pulls REAL SOLD COMPs via the search API (zip-level).
+// Uses the warm browser session (same as scraper-v2) — never bare node-fetch (PX blocks it).
+const puppeteer = require('puppeteer-extra');
+const StealthPlugin = require('puppeteer-extra-plugin-stealth');
+const fs = require('fs');
+const path = require('path');
+
+puppeteer.use(StealthPlugin());
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+
+// ---- extraction from SSR payload (pure function — offline-testable) ----
+function extractFromSSR(nextData) {
+  const cp = nextData?.props?.pageProps?.componentProps || {};
+  let cache = null;
+  try { cache = typeof cp.gdpClientCache === 'string' ? JSON.parse(cp.gdpClientCache) : cp.gdpClientCache; } catch {}
+  if (!cache) return null;
+  let prop = null;
+  for (const k of Object.keys(cache)) {
+    const v = cache[k];
+    if (v && typeof v === 'object' && v.property && v.property.zpid) { prop = v.property; break; }
+  }
+  if (!prop) return null;
+  const rf = prop.resoFacts || {};
+  const photoUrls = [];
+  for (const src of [prop.responsivePhotos, prop.originalPhotos, prop.carouselPhotos]) {
+    if (!Array.isArray(src)) continue;
+    for (const p of src) {
+      if (typeof p === 'string') { photoUrls.push(p); continue; }
+      const u = (typeof p.url === 'string' && p.url.startsWith('http')) ? p.url
+              : (typeof p.highRes === 'string' && p.highRes.startsWith('http')) ? p.highRes
+              : p?.mixedSources?.jpeg?.at(-1)?.url || p?.mixedSources?.webp?.at(-1)?.url;
+      if (typeof u === 'string' && u.startsWith('http') && !photoUrls.includes(u)) photoUrls.push(u);
+    }
+    if (photoUrls.length >= 8) break;
+  }
+  if (!photoUrls.length && typeof prop.hiResImageLink === 'string') photoUrls.push(prop.hiResImageLink);
+
+  return {
+    zpid: prop.zpid,
+    url: prop.hdpUrl || null,
+    street: prop.streetAddress || null,
+    city: prop.city || null,
+    state: prop.state || null,
+    zip: prop.zipcode || null,
+    latitude: prop.latitude, longitude: prop.longitude,
+    price: prop.price ?? null,
+    beds: prop.bedrooms ?? rf.bedrooms ?? null,
+    baths: prop.bathrooms ?? rf.bathrooms ?? null,
+    sqft: prop.livingArea ?? prop.livingAreaValue ?? null,
+    lotSize: prop.lotSize ?? rf.lotSize ?? null,
+    pricePerSqft: rf.pricePerSquareFoot ?? (prop.price && prop.livingArea ? Math.round(prop.price / prop.livingArea) : null),
+    homeType: rf.propertySubType?.[0] ?? prop.homeType ?? null,
+    homeStatus: prop.homeStatus ?? null,
+    yearBuilt: rf.yearBuilt ?? null,
+    parking: {
+      capacity: rf.parkingCapacity ?? null,
+      garage: rf.garageParkingCapacity ?? null,
+      carport: rf.carportParkingCapacity ?? null,
+      hasGarage: rf.hasGarage ?? null,
+      hasCarport: rf.hasCarport ?? null,
+      features: rf.parkingFeatures ?? null,
+    },
+    zestimate: prop.zestimate ?? null,
+    rentZestimate: prop.rentZestimate ?? null,
+    daysOnZillow: prop.daysOnZillow ?? null,
+    timeOnZillow: prop.timeOnZillow ?? null,
+    datePosted: prop.datePosted ?? null,
+    priorPrice: prop.priceChange ?? null,
+    priorPriceDate: prop.priceChangeDateString ?? prop.priceChangeDate ?? null,
+    lastSoldPrice: prop.lastSoldPrice ?? null,
+    lastSoldDate: prop.dateSoldString ?? null,
+    propertyTaxRatePct: prop.propertyTaxRate ?? null,
+    annualTaxEstimate: prop.propertyTaxRate && prop.price ? Math.round(prop.price * prop.propertyTaxRate / 100) : null,
+    monthlyHoaFee: prop.monthlyHoaFee ?? null,
+    mlsId: prop.mlsid ?? null,
+    listingProvider: prop.listingProvider ?? null,
+    description: prop.description ?? null,
+    whatILove: prop.whatILove ?? null,
+    pageViewCount: prop.pageViewCount ?? null,
+    favoriteCount: prop.favoriteCount ?? null,
+    sellingSoon: prop.sellingSoon ?? null,
+    photos: photoUrls,
+  };
+}
+
+// ---- sold comps via the search API (run inside the page session) ----
+async function fetchSoldComps(page, zip, ppsf) {
+  const res = await page.evaluate(async (zipCode, targetPpsf) => {
+    const body = {
+      searchQueryState: {
+        pagination: { currentPage: 1 }, isMapVisible: true,
+        mapBounds: { west: -98.5, east: -97.0, south: 29.8, north: 30.8 },
+        regionSelection: [{ regionId: Number(zipCode), regionType: 11 }],
+        filterState: {
+          sortSelection: { value: 'globalrelevanceex' },
+          isAllHomes: { value: true }, rs: { value: true }, soldInLast: { value: '1y' },
+        },
+        isListVisible: true,
+      },
+      wants: { cat1: ['listResults'] }, requestId: 9, isDebugRequest: false,
+    };
+    const r = await fetch('/async-create-search-page-state', {
+      method: 'PUT', credentials: 'include', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+    if (!r.ok) return { err: 'HTTP ' + r.status };
+    const j = await r.json();
+    const list = j?.cat1?.searchResults?.listResults || [];
+    return list.map(x => ({
+      street: x.addressStreet, zip: x.addressZipcode,
+      price: x.unformattedPrice ?? x.price, beds: x.beds, baths: x.baths,
+      area: x.area, ppsf: x.pricePerSquareFoot ?? (x.area ? Math.round((x.unformattedPrice ?? 0) / x.area) : null),
+      soldDate: x.soldDate ?? x.dateSoldString ?? null,
+      url: x.detailUrl, lat: x.latLong?.latitude, lng: x.latLong?.longitude,
+    }));
+  }, zip, ppsf);
+  if (res.err) return { err: res.err };
+  const comps = res.filter(c => c.price && c.price > 0 && c.area && c.area > 0);
+  // nearest by $/sqft difference, then size proximity
+  comps.sort((a, b) => (Math.abs(a.ppsf - ppsf) - Math.abs(b.ppsf - ppsf)) || (Math.abs(a.area - (a.area || 0)) - Math.abs(b.area - (b.area || 0))));
+  return { comps: comps.slice(0, 5) };
+}
+
+async function main() {
+  const args = process.argv.slice(2);
+  const opts = { out: '.', photosDir: null, headless: false };
+  let target = null, propsFile = null, streetSub = null;
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--out') opts.out = args[++i];
+    else if (args[i] === '--photos') opts.photosDir = args[++i];
+    else if (args[i] === '--headless') opts.headless = true;
+    else if (args[i] === '--from') propsFile = args[++i];
+    else if (target === null) target = args[i];
+  }
+  if (propsFile) {
+    const list = JSON.parse(fs.readFileSync(propsFile, 'utf8'));
+    streetSub = target;
+    const hit = list.find(r => streetSub && (r.street || '').toLowerCase().includes(streetSub.toLowerCase()));
+    if (!hit) { console.error('no property matches:', streetSub); process.exit(1); }
+    target = hit.url || `https://www.zillow.com/homedetails/${hit.zpid}_zpid/`;
+  }
+  if (!target) { console.error('usage: node enrich.js <zpid|url> | --from properties.json <street>'); process.exit(1); }
+  if (!/^https?:/.test(target)) target = `https://www.zillow.com/homedetails/${target}_zpid/`;
+
+  const browser = await puppeteer.launch({
+    headless: opts.headless, defaultViewport: null,
+    userDataDir: path.join(__dirname, 'user_data'),
+    args: ['--start-maximized', '--disable-blink-features=AutomationControlled', '--no-sandbox'],
+  });
+  const page = await browser.newPage();
+  try {
+    await page.goto(target, { waitUntil: 'domcontentloaded', timeout: 90000 });
+    await sleep(4000);
+    const denied = await page.evaluate(() => document.title.includes('denied')).catch(() => false);
+    if (denied) { console.error('BLOCKED by Zillow — wait for cooldown (or solve captcha in the window) and retry'); await browser.close(); process.exit(2); }
+
+    const ssr = await page.evaluate(() => {
+      const el = document.getElementById('__NEXT_DATA__');
+      return el ? JSON.parse(el.textContent) : null;
+    });
+    const rec = extractFromSSR(ssr);
+    if (!rec) { console.error('could not extract property data from page'); await browser.close(); process.exit(1); }
+
+    // sold comps
+    const sold = await fetchSoldComps(page, rec.zip, rec.pricePerSqft);
+    rec.comps = sold.comps || [];
+    if (sold.err) console.log('  comps note:', sold.err);
+
+    fs.mkdirSync(opts.out, { recursive: true });
+    const outFile = path.join(opts.out, `enriched_${rec.zpid}.json`);
+    fs.writeFileSync(outFile, JSON.stringify(rec, null, 1));
+    console.log(`✅ enriched ${rec.street}, ${rec.city} ${rec.zip} → ${outFile}`);
+    console.log(`  $${rec.price?.toLocaleString()} | ${rec.beds}bd/${rec.baths}ba ${rec.sqft}sqft | built ${rec.yearBuilt} | zest $${rec.zestimate?.toLocaleString()} | DOM ${rec.daysOnZillow}`);
+    console.log(`  prior: $${rec.priorPrice?.toLocaleString() ?? 'n/a'} | last sold: $${rec.lastSoldPrice?.toLocaleString() ?? 'n/a'} ${rec.lastSoldDate ?? ''} | photos: ${rec.photos.length}`);
+    console.log(`  comps (${rec.comps.length}):`);
+    for (const c of rec.comps) console.log(`    ${c.street} | $${c.price?.toLocaleString()} | ${c.beds}bd ${c.area}sqft | $${c.ppsf}/sqft | sold ${c.soldDate ?? '?'}`);
+
+    if (opts.photosDir && rec.photos.length) {
+      fs.mkdirSync(opts.photosDir, { recursive: true });
+      let n = 0;
+      for (const u of rec.photos.slice(0, 6)) {
+        try {
+          const r = await fetch(u, { headers: { 'User-Agent': 'Mozilla/5.0' } });
+          if (r.ok) {
+            const buf = Buffer.from(await r.arrayBuffer());
+            fs.writeFileSync(path.join(opts.photosDir, `${rec.zpid}_${n}.jpg`), buf);
+            n++;
+          }
+        } catch {}
+        await sleep(400);
+      }
+      console.log(`  downloaded ${n} photos → ${opts.photosDir}`);
+    }
+  } catch (e) {
+    console.error('FATAL:', e.message);
+    process.exit(1);
+  } finally {
+    await browser.close().catch(() => {});
+  }
+}
+
+// offline self-test mode: parse a saved __NEXT_DATA__ file
+if (process.argv[2] === '--test-parse') {
+  const raw = fs.readFileSync(process.argv[3], 'utf8');
+  const rec = extractFromSSR(JSON.parse(raw));
+  if (!rec) { console.error('PARSE FAILED'); process.exit(1); }
+  console.log('PARSE OK:', JSON.stringify({ street: rec.street, price: rec.price, beds: rec.beds, baths: rec.baths, sqft: rec.sqft, yearBuilt: rec.yearBuilt, zestimate: rec.zestimate, rentZestimate: rec.rentZestimate, dom: rec.daysOnZillow, photos: rec.photos.length, ppsf: rec.pricePerSqft, taxRate: rec.propertyTaxRatePct, annualTaxEst: rec.annualTaxEstimate, parking: rec.parking, priorPrice: rec.priorPrice, lastSold: rec.lastSoldPrice, description: (rec.description || '').slice(0, 80) }, null, 1));
+} else {
+  main().catch(e => { console.error('FATAL:', e.message); process.exit(1); });
+}
