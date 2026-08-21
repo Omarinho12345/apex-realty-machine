@@ -140,17 +140,25 @@ async function importLeads(file) {
   };
   let imported = 0, rejected = 0;
   const reasons = {};
+  // Batch-verify ALL emails up front (SMTP probes, concurrency 5) — the vendored
+  // verifier caches MX/catch-all per domain, so one pass beats per-lead sequential.
+  const { verifyBatch, verdict } = require('./lib/verify');
+  const recs = [];
   for (const row of rows.slice(1)) {
     if (!row[idx('email')]) continue;
-    const rec = {
+    recs.push({
       first: get(row, map.first),
       company: get(row, map.company),
       email: get(row, map.email).toLowerCase(),
       city: get(row, map.city),
       title: get(row, map.title),
       stage: 0, nextAt: new Date().toISOString(),
-    };
-    const v = await verify(rec.email);
+    });
+  }
+  console.log(`Verifying ${recs.length} emails (syntax + disposable + role + MX + SMTP)...`);
+  const { byEmail, summary } = await verifyBatch(recs.map((r) => r.email));
+  for (const rec of recs) {
+    const v = verdict(byEmail.get(rec.email));
     if (!v.ok) { rejected++; reasons[v.reason] = (reasons[v.reason] || 0) + 1; continue; }
     if (db.leads[rec.email]) { rejected++; reasons.duplicate = (reasons.duplicate || 0) + 1; continue; }
     db.leads[rec.email] = rec;
@@ -159,6 +167,7 @@ async function importLeads(file) {
   state.save();
   console.log(`Imported ${imported} leads from ${file}`);
   console.log('Rejected:', rejected, reasons);
+  console.log(`Verifier: ${summary.total} checked | ${summary.valid} valid | ${summary.risky} risky | ${summary.unknown} unknown | ${summary.invalid} invalid | ${summary.disposable} disposable | ${summary.role} role`);
 }
 
 // --- test-send -------------------------------------------------------------

@@ -1,0 +1,72 @@
+[
+  {
+    "email": "valid@example.com",
+    "status": "valid",
+    "confidence": 95,
+    "catch_all_domain": "",
+    "reason": "smtp_accepted"
+  },
+  {
+    "email": "invalid@example.com",
+    "status": "invalid",
+    "confidence": 5,
+    "catch_all_domain": "",
+    "reason": "smtp_rejected (code 550)"
+  },
+  {
+    "email": "risky@catchall.test",
+    "status": "risky",
+    "confidence": 50,
+    "catch_all_domain": "catchall.test",
+    "reason": "smtp_accepted; catch_all_domain"
+  },
+  {
+    "email": "support@example.com",
+    "status": "valid",
+    "confidence": 95,
+    "catch_all_domain": "",
+    "reason": "smtp_accepted; role_account"
+  },
+  {
+    "email": "test@mailinator.com",
+    "status": "disposable",
+    "confidence": 5,
+    "catch_all_domain": "",
+    "reason": "disposable_domain"
+  },
+  {
+    "email": "bad syntax",
+    "status": "invalid",
+    "confidence": 0,
+    "catch_all_domain": "",
+    "reason": "invalid_syntax"
+  },
+  {
+    "email": "someone@fake-domain-xyz123.com",
+    "status": "invalid",
+    "confidence": 10,
+    "catch_all_domain": "",
+    "reason": "no_mx_records_or_domain_not_found"
+  },
+  {
+    "email": "valid@gmail.com",
+    "status": "unknown",
+    "confidence": 30,
+    "catch_all_domain": "",
+    "reason": "smtp_unreliable_domain:rcpt_accepted"
+  },
+  {
+    "email": "invalid@gmail.com",
+    "status": "unknown",
+    "confidence": 30,
+    "catch_all_domain": "",
+    "reason": "smtp_unreliable_domain:rcpt_rejected"
+  },
+  {
+    "email": "greylisted@example.com",
+    "status": "unknown",
+    "confidence": 30,
+    "catch_all_domain": "",
+    "reason": "smtp_unknown"
+  }
+]

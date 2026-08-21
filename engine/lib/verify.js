@@ -1,42 +1,41 @@
-// lib/verify.js — free email verification: syntax + MX + blocklist. No paid services.
-const dns = require('dns').promises;
+// lib/verify.js — batch email verification via the vendored verifier
+// (syntax + disposable blocklist + role detection + MX + SMTP probe + catch-all).
+// Policy (handoff philosophy — "no verifier is 100%: free checks catch bulk,
+// bounce-watch catches residue, 3% guardrail protects the domain"):
+//   REJECT: invalid, disposable, role
+//   ACCEPT: valid, risky, unknown   ← unknown is sendable; bounce-watch handles the residue.
+// Probes use MAIL FROM verify@apexrealtyintel.com (owned domain, SPF/DKIM live) for better acceptance.
+const path = require('path');
+const { verifyEmails } = require(path.join(__dirname, '..', 'verifier', 'src', 'verifier.js'));
 
-const EMAIL_RE = /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/;
+const MAIL_FROM_DOMAIN = 'apexrealtyintel.com';
 
-// Common disposable / temp-mail domains (free check; extend as needed)
-const DISPOSABLE = new Set([
-  'mailinator.com','guerrillamail.com','sharklasers.com','grr.la','temp-mail.org','tempmail.com',
-  '10minutemail.com','throwawaymail.com','yopmail.com','getnada.com','maildrop.cc','mohmal.com',
-  'trashmail.com','mailnesia.com','dispostable.com','spam4.me','33mail.com','fakeinbox.com',
-  'emailondeck.com','mailcatch.com','mintemail.com','tmail.ws','tmpmail.org','burnermail.io',
-]);
-
-const ROLE_PREFIXES = /^(info|sales|support|admin|office|contact|hello|mail|webmaster|noreply|no-reply|postmaster|abuse|team)@/i;
-
-const MX_CACHE = new Map();
-
-async function hasMx(domain) {
-  if (MX_CACHE.has(domain)) return MX_CACHE.get(domain);
-  try {
-    const recs = await dns.resolveMx(domain);
-    const ok = Array.isArray(recs) && recs.length > 0;
-    MX_CACHE.set(domain, ok);
-    return ok;
-  } catch {
-    MX_CACHE.set(domain, false);
-    return false;
-  }
+// Policy mapping for a single verifier result → { ok, reason?, status?, confidence? }
+function verdict(result) {
+  if (!result) return { ok: false, reason: 'no-result' };
+  if (result.status === 'invalid') return { ok: false, reason: 'invalid', status: result.status, confidence: result.confidence };
+  if (result.status === 'disposable') return { ok: false, reason: 'disposable', status: result.status, confidence: result.confidence };
+  if (result.status === 'role' || result.role === true) return { ok: false, reason: 'role', status: 'role', confidence: result.confidence };
+  return { ok: true, status: result.status, confidence: result.confidence, reason: result.reason };
 }
 
-// Returns { ok, reason? }
+// Batch-verify a list of emails (concurrent SMTP probes, per-domain MX/catch-all caching).
+// Returns { byEmail: Map<email, result>, summary }
+async function verifyBatch(emails, opts = {}) {
+  const { results, summary } = await verifyEmails(emails, {
+    concurrency: opts.concurrency || 5,
+    delayMs: opts.delayMs != null ? opts.delayMs : 150,
+    mailFromDomain: MAIL_FROM_DOMAIN,
+  });
+  const byEmail = new Map(results.map((r) => [r.email, r]));
+  return { byEmail, summary };
+}
+
+// Single-email convenience (compat; imports should use verifyBatch).
 async function verify(email) {
-  const e = (email || '').trim().toLowerCase();
-  if (!EMAIL_RE.test(e)) return { ok: false, reason: 'syntax' };
-  const [, domain] = e.split('@');
-  if (DISPOSABLE.has(domain)) return { ok: false, reason: 'disposable' };
-  if (ROLE_PREFIXES.test(e.split('@')[0])) return { ok: false, reason: 'role' };
-  if (!(await hasMx(domain))) return { ok: false, reason: 'no-mx' };
-  return { ok: true };
+  const key = String(email || '').trim().toLowerCase();
+  const { byEmail } = await verifyBatch([key]);
+  return verdict(byEmail.get(key));
 }
 
-module.exports = { verify, hasMx };
+module.exports = { verify, verifyBatch, verdict, MAIL_FROM_DOMAIN };

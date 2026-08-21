@@ -1,0 +1,11 @@
+email,status,confidence,catch_all_domain,reason
+valid@example.com,valid,95,,smtp_accepted
+invalid@example.com,invalid,5,,smtp_rejected (code 550)
+risky@catchall.test,risky,50,catchall.test,smtp_accepted; catch_all_domain
+support@example.com,valid,95,,smtp_accepted; role_account
+test@mailinator.com,disposable,5,,disposable_domain
+bad syntax,invalid,0,,invalid_syntax
+someone@fake-domain-xyz123.com,invalid,10,,no_mx_records_or_domain_not_found
+valid@gmail.com,unknown,30,,smtp_unreliable_domain:rcpt_accepted
+invalid@gmail.com,unknown,30,,smtp_unreliable_domain:rcpt_rejected
+greylisted@example.com,unknown,30,,smtp_unknown

@@ -1,0 +1,6 @@
+email,status,confidence,catch_all_domain,reason
+google@gmail.com,unknown,30,,smtp_unreliable_domain:rcpt_rejected
+no-such-user-8f3k2j9x7q@gmail.com,unknown,30,,smtp_unreliable_domain:rcpt_rejected
+test@mailinator.com,disposable,5,,disposable_domain
+support@google.com,risky,50,google.com,smtp_accepted; catch_all_domain
+someone@fake-domain-xyz123.com,invalid,10,,no_mx_records_or_domain_not_found
