@@ -1,8 +1,8 @@
 #!/usr/bin/env node
-// brief-gen.js — property brief PDF generator (per strategy/apex-brief-generation.md).
+// brief-gen.js — property brief PDF generator (per strategy/apex-brief-generation.md, Render Rules v2).
 //   node brief-gen.js <enriched.json> [--prose prose.json] [--out DIR] [--lead "First Name"]
-// Deterministic layout; numbers injected from JSON only. LLM writes ONLY the 4 prose
-// blocks (passed via --prose). QA gate runs on every brief; blocks on any failure.
+// Deterministic layout; numbers injected from JSON only. LLM writes ONLY the prose blocks
+// (via --prose). QA gate runs on every brief; blocks on any failure.
 const puppeteer = require('puppeteer-extra');
 const StealthPlugin = require('puppeteer-extra-plugin-stealth');
 const fs = require('fs');
@@ -11,12 +11,21 @@ puppeteer.use(StealthPlugin());
 
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
-// ---------------- QA GATE (from the spec §7) ----------------
-function qaGate(rec, prose, html) {
+// ---------------- helpers ----------------
+const fmt = (n) => n == null ? '—' : '$' + n.toLocaleString('en-US');
+function humanize(s) {
+  if (!s) return '—';
+  return String(s).replace(/_/g, ' ').toLowerCase().replace(/\b\w/g, (c) => c.toUpperCase());
+}
+const stripHouseNumber = (street) => (street || '').replace(/^\d+\s*/, '');
+const hiRes = (u) => (u || '').replace(/-p_d\.jpg$/, '-o_a.jpg'); // upgrade thumbnail → ~1024px
+
+// ---------------- QA GATE (spec §7 + §9.4) ----------------
+function qaGate(rec, prose, html, pdfInfo) {
   const errors = [];
-  // scrub base64 (photos) — they'd poison every text scan below
   const scrub = (t) => t.replace(/data:image\/[^;]+;base64,[A-Za-z0-9+/=]+/g, '');
   const htmlText = scrub(html);
+  const textOnly = htmlText.replace(/<[^>]*>/g, ' ').replace(/\s{2,}/g, ' ');
   const jsonText = scrub(JSON.stringify(rec));
   const fullUrl = rec.url && rec.url.startsWith('http') ? rec.url : 'https://www.zillow.com' + (rec.url || '');
   // 1. range sanity
@@ -32,170 +41,180 @@ function qaGate(rec, prose, html) {
     const clean = n.replace(/,/g, '');
     if (!jsonText.includes(clean) && !jsonText.includes(n)) errors.push(`prose numeral ${n} not in JSON`);
   }
-  // 3. spacing scan (on rendered text — strip tags/attributes so CSS doesn't false-positive)
-  const textOnly = htmlText.replace(/<[^>]*>/g, ' ').replace(/\s{2,}/g, ' ');
+  // 3. spacing scan
   const artifacts = textOnly.match(/[a-z][A-Z]{2,}/g) || [];
   const badWords = (textOnly.match(/\S{26,}/g) || []).filter(w => !w.includes('—') && !w.includes('/') && !w.includes('.'));
   if (artifacts.length) errors.push(`spacing artifacts: ${artifacts.slice(0, 5)}`);
   if (badWords.length) errors.push(`overlong words: ${badWords.slice(0, 3)}`);
-  if (/\$\d+\$/.test(htmlText)) errors.push('doubled currency');
-  // 4. encoding
-  if (/[\uFFFD]/.test(htmlText)) errors.push('replacement chars in output');
-  if (/Confidential\s+\d/.test(htmlText)) errors.push('stray digit after Confidential');
+  if (/\$\d+\$/.test(textOnly)) errors.push('doubled currency');
+  // 4. encoding + enum leakage (spec §9.4: raw underscores block)
+  if (/[\uFFFD]/.test(textOnly)) errors.push('replacement chars in output');
+  if (/Confidential\s+\d/.test(textOnly)) errors.push('stray digit after Confidential');
+  if (/[A-Z]_[A-Z]/.test(textOnly)) errors.push('raw enum (underscore) leaked into output');
   // 5. link check
   if (!fullUrl || !/zillow\.com/.test(fullUrl)) errors.push('missing Zillow link');
   // 6. completeness
   for (const k of ['price', 'beds', 'baths', 'sqft', 'zestimate', 'street', 'city', 'state', 'zip']) {
     if (rec[k] == null) errors.push(`missing required field: ${k}`);
   }
-  if (/None|null|undefined/i.test(htmlText)) errors.push('null/None leaked into output');
+  if (/None|null|undefined/i.test(textOnly)) errors.push('null/None leaked into output');
+  // 7. file check (spec §9.1): 4-6 pages, no grossly underfull pages
+  if (pdfInfo) {
+    if (pdfInfo.pages < 4 || pdfInfo.pages > 6) errors.push(`page count ${pdfInfo.pages} outside 4-6`);
+    if (pdfInfo.fillRatio < 0.55) errors.push(`pages underfull (fill ratio ${(pdfInfo.fillRatio * 100).toFixed(0)}%)`);
+  }
   return errors;
 }
 
-// ---------------- HTML TEMPLATE (deterministic; numbers from JSON) ----------------
+// ---------------- HTML TEMPLATE (deterministic; flowing layout per §9) ----------------
 function buildHtml(rec, prose, lead) {
-  const fmt = (n) => n == null ? '—' : '$' + n.toLocaleString('en-US');
   const ppsf = rec.pricePerSqft ?? (rec.price && rec.sqft ? Math.round(rec.price / rec.sqft) : null);
-  const arvLow = Math.round(rec.zestimate * 0.9), arvHigh = Math.round(rec.zestimate * 1.1);
-  const rehab = Math.max(5000, Math.round((rec.sqft * 12) / 500) * 500);
+  const arvLow = rec.arvLow ?? (rec.zestimate ? Math.round(rec.zestimate * 0.9) : null);
+  const arvHigh = rec.arvHigh ?? (rec.zestimate ? Math.round(rec.zestimate * 1.1) : null);
+  const rehab = rec.rehabEstimate ?? (rec.sqft ? Math.max(5000, Math.round((rec.sqft * 12) / 500) * 500) : null);
   const dom = rec.daysOnZillow ?? '—';
+  const discountPct = rec.discountPct ?? (rec.zestimate && rec.price ? Math.round((1 - rec.price / rec.zestimate) * 1000) / 10 : null);
+
   const comps = (rec.comps || []).slice(0, 5);
-  const maxPpsf = Math.max(ppsf || 0, ...comps.map(c => c.ppsf || 0), 1);
+  const compPpsfs = comps.map(c => c.ppsf).filter(Boolean);
+  const compSpread = compPpsfs.length ? Math.max(...compPpsfs) - Math.min(...compPpsfs) : 0;
+  const tightBand = compPpsfs.length && (compSpread <= 10 || (ppsf && compSpread / ppsf < 0.15));
+  const allDates = comps.length && comps.every(c => c.soldDate);
+  const maxPpsf = Math.max(ppsf || 0, ...compPpsfs, 1);
 
-  // comps bar chart (inline SVG, generated in code)
-  const barW = 460, barH = 200, pad = 30;
-  const rows = [{ label: 'SUBJECT', v: ppsf || 0, sub: rec.street }, ...comps.map(c => ({ label: (c.street || '?').split(' ')[0], v: c.ppsf || 0, sub: c.street || '' }))];
-  const chart = `<svg viewBox="0 0 ${barW} ${barH}" xmlns="http://www.w3.org/2000/svg" style="width:100%;height:auto">
-    ${rows.map((r, i) => {
-      const x = pad + i * ((barW - pad * 2) / rows.length);
-      const h = Math.max(2, (r.v / maxPpsf) * (barH - 60));
-      const y = barH - 30 - h;
-      return `<g><rect x="${x + 8}" y="${y}" width="${(barW - pad * 2) / rows.length - 16}" height="${h}" fill="${i === 0 ? '#1a2b4a' : '#3e6b9e'}" rx="3"/>
-        <text x="${x + (barW - pad * 2) / rows.length / 2}" y="${y - 6}" text-anchor="middle" font-size="11" fill="#222">${r.v ? '$' + r.v : '—'}</text>
-        <text x="${x + (barW - pad * 2) / rows.length / 2}" y="${barH - 8}" text-anchor="middle" font-size="9" fill="#555">${r.label}</text></g>`;
-    }).join('')}
-  </svg>`;
+  // comps visual: range strip (tight band) or bar chart (wide spread)
+  let compsVisual = '';
+  if (comps.length && tightBand) {
+    const lo = Math.min(...compPpsfs), hi = Math.max(...compPpsfs);
+    compsVisual = `<p style="font-size:12pt;background:#f0f3f8;border:1px solid #d4dce8;padding:10px 14px;border-radius:4px">
+      <strong>Comps:</strong> $${lo}–$${hi}/sqft · <strong>Subject:</strong> $${ppsf}/sqft as-is</p>`;
+  } else if (comps.length) {
+    const rows = [{ label: 'Subject', v: ppsf || 0 }, ...comps.map(c => ({ label: stripHouseNumber(c.street).split(' ')[0] || '?', v: c.ppsf || 0 }))];
+    const bw = 440, bh = 180, pad = 28;
+    compsVisual = `<svg viewBox="0 0 ${bw} ${bh}" xmlns="http://www.w3.org/2000/svg" style="width:100%;height:auto">
+      ${rows.map((r, i) => {
+        const x = pad + i * ((bw - pad * 2) / rows.length);
+        const h = Math.max(2, (r.v / maxPpsf) * (bh - 52));
+        const y = bh - 26 - h;
+        return `<g><rect x="${x + 6}" y="${y}" width="${(bw - pad * 2) / rows.length - 12}" height="${h}" fill="${i === 0 ? '#1a2b4a' : '#3e6b9e'}" rx="3"/>
+          <text x="${x + (bw - pad * 2) / rows.length / 2}" y="${y - 5}" text-anchor="middle" font-size="11" fill="#222">$${r.v}</text>
+          <text x="${x + (bw - pad * 2) / rows.length / 2}" y="${bh - 6}" text-anchor="middle" font-size="9" fill="#555">${r.label}</text></g>`;
+      }).join('')}
+    </svg>`;
+  }
 
-  const photo = (src) => src ? `<img src="${src}" style="width:100%;height:auto;border-radius:4px"/>` : '';
-  const hero = rec.photos?.[0] ? photo(rec.photos[0]) : '';
-  const grid = (rec.photos || []).slice(1, 5).map(p => `<div style="flex:1;min-width:40%">${photo(p)}</div>`).join('');
-
-  const compRows = comps.map(c => `<tr><td>${c.street || '—'}</td><td>${fmt(c.price)}</td><td>${c.area ?? '—'}</td><td>${c.ppsf ? '$' + c.ppsf : '—'}</td><td>${c.soldDate ?? 'recent'}</td></tr>`).join('');
+  const compRows = comps.map(c => `<tr><td>${c.street || '—'}</td><td>${fmt(c.price)}</td><td>${c.area ?? '—'}</td><td>$${c.ppsf ?? '—'}</td>${allDates ? `<td>${c.soldDate}</td>` : ''}</tr>`).join('');
   const compsSection = comps.length
-    ? `<h2>Comparable Sales</h2>${chart}<table><tr><th>Address</th><th>Sold</th><th>Sqft</th><th>$/sqft</th><th>Sold</th></tr>${compRows}</table>
-       <p style="font-size:12px;color:#333"><strong>Takeaway:</strong> comps cluster at $${Math.min(...comps.map(c => c.ppsf || 0))}–$${Math.max(...comps.map(c => c.ppsf || 0))}/sqft vs subject at $${ppsf}/sqft as-is.</p>`
+    ? `<h2>Comparable Sales</h2>${compsVisual}
+       <table><tr><th>Address</th><th>Sold</th><th>Sqft</th><th>$/sqft</th>${allDates ? '<th>Sold</th>' : ''}</tr>${compRows}</table>
+       <p style="font-size:11pt;color:#333"><strong>Takeaway:</strong> comps cluster at $${Math.min(...compPpsfs)}–$${Math.max(...compPpsfs)}/sqft vs subject at $${ppsf}/sqft as-is.</p>`
     : `<h2>Comparable Sales</h2><p>Comps unavailable for this property — figures omitted rather than estimated.</p>`;
 
+  const photo = (u) => u ? `<img src="${u}" style="width:100%;height:auto;border-radius:4px"/>` : '';
+  const hero = rec.photos?.[0] ? photo(hiRes(rec.photos[0])) : '';
+  const grid = (rec.photos || []).slice(1, 5).map((p, i) =>
+    `<div style="width:48%;${i % 2 === 0 ? 'margin-right:4%' : ''};break-inside:avoid;margin-bottom:8px">${photo(hiRes(p))}</div>`).join('');
+
   return `<!DOCTYPE html><html><head><meta charset="utf-8"><style>
-    @page { size: Letter; margin: 14mm 14mm 16mm 14mm; }
-    body { font-family: Arial, Helvetica, sans-serif; color: #1c1c1c; font-size: 12px; line-height: 1.5; }
-    .page { page-break-after: always; }
-    .page:last-child { page-break-after: auto; }
-    h1 { font-size: 22px; color: #1a2b4a; margin: 0 0 4px 0; }
-    h2 { font-size: 15px; color: #1a2b4a; border-bottom: 2px solid #1a2b4a; padding-bottom: 3px; margin: 18px 0 10px 0; }
-    table { width: 100%; border-collapse: collapse; margin: 8px 0; }
-    th, td { border: 1px solid #ccc; padding: 5px 7px; text-align: left; font-size: 11px; }
+    @page { size: Letter; margin: 13mm 14mm 14mm 14mm; }
+    body { font-family: Arial, Helvetica, sans-serif; color: #1c1c1c; font-size: 11pt; line-height: 1.5; }
+    h1 { font-size: 20pt; color: #1a2b4a; margin: 0 0 4px 0; }
+    h2 { font-size: 14pt; color: #1a2b4a; border-bottom: 2px solid #1a2b4a; padding-bottom: 3px; margin: 16px 0 9px 0; break-after: avoid; }
+    table { width: 100%; border-collapse: collapse; margin: 8px 0; break-inside: avoid; }
+    th, td { border: 1px solid #ccc; padding: 5px 7px; text-align: left; font-size: 10pt; }
     th { background: #f0f3f8; color: #1a2b4a; }
     .muted { color: #666; }
-    .brand { letter-spacing: 3px; font-size: 13px; color: #1a2b4a; font-weight: bold; }
-    .tag { display: inline-block; background: #1a2b4a; color: #fff; padding: 2px 10px; border-radius: 3px; font-size: 10px; }
+    .brand { letter-spacing: 3px; font-size: 11pt; color: #1a2b4a; font-weight: bold; }
+    .stats { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0 14px 0; }
+    .stat { flex: 1; min-width: 30%; background: #f0f3f8; border: 1px solid #d4dce8; border-radius: 4px; padding: 7px 10px; font-size: 10pt; }
+    .stat b { display: block; font-size: 13pt; color: #1a2b4a; }
     .cards { display: flex; gap: 10px; }
-    .card { flex: 1; border: 1px solid #ccc; border-radius: 5px; padding: 8px; font-size: 11px; }
-    .card h3 { margin: 0 0 5px 0; font-size: 12px; color: #1a2b4a; }
+    .card { flex: 1; border: 1px solid #ccc; border-radius: 5px; padding: 8px 10px; font-size: 10.5pt; break-inside: avoid; }
+    .card h3 { margin: 0 0 5px 0; font-size: 11pt; color: #1a2b4a; }
     .cols { display: flex; gap: 14px; }
     .col { flex: 1; }
-    .big { font-size: 26px; color: #1a2b4a; font-weight: bold; }
-    .disc { border: 1px solid #ddd; background: #fafafa; padding: 8px; font-size: 10px; color: #555; margin-top: 16px; }
+    .keep { break-inside: avoid; }
+    .disc { border: 1px solid #ddd; background: #fafafa; padding: 8px 10px; font-size: 9.5pt; color: #555; margin-top: 14px; break-inside: avoid; }
     a { color: #1a2b4a; }
   </style></head><body>
 
-  <div class="page">
+  <div class="keep">
     <div class="brand">APEX REALTY SCOUTS</div>
     <h1>Property Intelligence Brief</h1>
     <div class="muted">${rec.street}, ${rec.city}, ${rec.state} ${rec.zip} · Generated ${new Date().toISOString().slice(0, 10)} · Prepared for ${lead} — Confidential</div>
     ${hero}
-  </div>
-
-  <div class="page">
-    <h2>Property Overview</h2>
-    <div class="cols">
-      <div class="col"><table>
-        <tr><th>Property Profile</th><th></th></tr>
-        <tr><td>Address</td><td>${rec.street}, ${rec.city} ${rec.zip}</td></tr>
-        <tr><td>Type</td><td>${rec.homeType ?? '—'}</td></tr>
-        <tr><td>Year Built</td><td>${rec.yearBuilt ?? '—'}</td></tr>
-        <tr><td>Lot Size</td><td>${rec.lotSize ? rec.lotSize.toLocaleString() + ' sqft' : '—'}</td></tr>
-        <tr><td>Parking</td><td>${rec.parking?.features?.join(', ') || (rec.parking?.hasGarage ? 'Garage' : '—')}</td></tr>
-        <tr><td>HOA</td><td>${rec.monthlyHoaFee != null ? '$' + rec.monthlyHoaFee + '/mo' : 'No HOA'}</td></tr>
-        <tr><td>MLS</td><td>${rec.mlsId ?? '—'}</td></tr>
-      </table></div>
-      <div class="col"><table>
-        <tr><th>Interior</th><th></th></tr>
-        <tr><td>Bedrooms</td><td>${rec.beds ?? '—'}</td></tr>
-        <tr><td>Bathrooms</td><td>${rec.baths ?? '—'}</td></tr>
-        <tr><td>Living Area</td><td>${rec.sqft ? rec.sqft.toLocaleString() + ' sqft' : '—'}</td></tr>
-        <tr><td>Price / Sqft</td><td>${ppsf ? '$' + ppsf : '—'}</td></tr>
-        <tr><td>Status</td><td>${rec.homeStatus ?? '—'}</td></tr>
-        <tr><td>Days on Zillow</td><td>${dom}</td></tr>
-      </table></div>
+    <div class="stats">
+      <div class="stat"><b>${fmt(rec.price)}</b>List price</div>
+      <div class="stat"><b>${ppsf ? '$' + ppsf : '—'}</b>$/sqft</div>
+      <div class="stat"><b>${rec.beds ?? '—'} bd / ${rec.baths ?? '—'} ba</b>${rec.sqft ? rec.sqft.toLocaleString() + ' sqft' : ''}</div>
+      <div class="stat"><b>${dom}</b>Days on market</div>
+      <div class="stat"><b>${discountPct != null ? discountPct + '%' : '—'}</b>Below Zestimate</div>
     </div>
-    <h2>Condition Summary</h2>
-    <p>${prose?.condition || '—'}</p>
-    <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:10px">${grid}</div>
   </div>
 
-  <div class="page">
-    <h2>Pricing &amp; Market Position</h2>
+  <h2>Property Overview</h2>
+  <div class="cols">
+    <div class="col keep"><table>
+      <tr><th>Property Profile</th><th></th></tr>
+      <tr><td>Address</td><td>${rec.street}, ${rec.city} ${rec.zip}</td></tr>
+      <tr><td>Type</td><td>${humanize(rec.homeType)}</td></tr>
+      <tr><td>Status</td><td>${humanize(rec.homeStatus)}</td></tr>
+      <tr><td>Year Built</td><td>${rec.yearBuilt ?? '—'}</td></tr>
+      <tr><td>Lot Size</td><td>${rec.lotSize ? rec.lotSize.toLocaleString() + ' sqft' : '—'}</td></tr>
+      <tr><td>Parking</td><td>${rec.parking?.features?.join(', ') || (rec.parking?.hasGarage ? 'Garage' : '—')}</td></tr>
+      <tr><td>HOA</td><td>${rec.monthlyHoaFee != null ? '$' + rec.monthlyHoaFee + '/mo' : 'No HOA'}</td></tr>
+      <tr><td>MLS</td><td>${rec.mlsId ?? '—'}</td></tr>
+    </table></div>
+    <div class="col keep"><table>
+      <tr><th>Interior</th><th></th></tr>
+      <tr><td>Bedrooms</td><td>${rec.beds ?? '—'}</td></tr>
+      <tr><td>Bathrooms</td><td>${rec.baths ?? '—'}</td></tr>
+      <tr><td>Living Area</td><td>${rec.sqft ? rec.sqft.toLocaleString() + ' sqft' : '—'}</td></tr>
+      <tr><td>Price / Sqft</td><td>${ppsf ? '$' + ppsf : '—'}</td></tr>
+      <tr><td>Rent Estimate</td><td>${rec.rentZestimate ? '$' + rec.rentZestimate.toLocaleString() + '/mo' : '—'}</td></tr>
+      <tr><td>Annual Taxes (est.)</td><td>${rec.annualTaxEstimate ? fmt(rec.annualTaxEstimate) : '—'}</td></tr>
+    </table></div>
+  </div>
+  <div class="keep"><h2>Condition Summary</h2><p>${prose?.condition || '—'}</p></div>
+  <div style="display:flex;flex-wrap:wrap;justify-content:space-between;margin-top:8px">${grid}</div>
+
+  <div class="keep"><h2>Pricing &amp; Market Position</h2>
     <table>
-      <tr><th>List Price</th><td class="big">${fmt(rec.price)}</td></tr>
+      <tr><th>List Price</th><td>${fmt(rec.price)}</td></tr>
       <tr><td>Prior Price</td><td>${rec.priorPrice ? fmt(rec.priorPrice) + (rec.priorPriceDate ? ' (' + rec.priorPriceDate + ')' : '') : 'No reduction'}</td></tr>
       <tr><td>$/Sqft</td><td>${ppsf ? '$' + ppsf : '—'}</td></tr>
-      <tr><td>Tax Assessed Value / Rate</td><td>${rec.propertyTaxRatePct ? rec.propertyTaxRatePct + '%' : '—'}</td></tr>
-      <tr><td>Annual Taxes (est.)</td><td>${rec.annualTaxEstimate ? fmt(rec.annualTaxEstimate) : '—'}</td></tr>
+      <tr><td>Tax Rate / Annual Taxes</td><td>${rec.propertyTaxRatePct ? rec.propertyTaxRatePct + '%' : '—'}${rec.annualTaxEstimate ? ' / ' + fmt(rec.annualTaxEstimate) : ''}</td></tr>
       <tr><td>Days on Market</td><td>${dom}</td></tr>
       <tr><td>Zillow Listing</td><td><a href="https://www.zillow.com${rec.url}">zillow.com${rec.url}</a></td></tr>
     </table>
     <h2>Market Context</h2>
     <p>${prose?.market || '—'}</p>
-    <div class="muted" style="font-size:11px">Zestimate ${fmt(rec.zestimate)} · Rent estimate ${fmt(rec.rentZestimate)}/mo · ${rec.pageViewCount ?? '—'} views · ${rec.favoriteCount ?? '—'} saves</div>
+    <div class="muted" style="font-size:10pt">Zestimate ${fmt(rec.zestimate)} · Rent estimate ${fmt(rec.rentZestimate)}/mo · ${rec.pageViewCount ?? '—'} views · ${rec.favoriteCount ?? '—'} saves</div>
   </div>
 
-  <div class="page">
-    ${compsSection}
-  </div>
+  <div class="keep">${compsSection}</div>
 
-  <div class="page">
-    <h2>Value Gap &amp; Investment Scenarios</h2>
-    <div class="cols">
-      <div class="col"><h3>Why it trades at a discount</h3>${prose?.discountWhy || '—'}</div>
-      <div class="col"><h3>Why that is opportunity</h3>${prose?.discountOpp || '—'}</div>
-    </div>
-    <div class="cards">
-      <div class="card"><h3>Fix &amp; Flip</h3>ARV ${fmt(arvLow)}–${fmt(arvHigh)} (Zestimate ±10%)<br/>Rehab est. ${fmt(rehab)} (model heuristic)<br/>Gross spread ${fmt(Math.max(0, rec.zestimate - rec.price - rehab))}</div>
-      <div class="card"><h3>Rental</h3>Rent est. ${fmt(rec.rentZestimate)}/mo<br/>Annual tax est. ${fmt(rec.annualTaxEstimate)}<br/>Yield ≈ ${rec.rentZestimate ? (rec.rentZestimate * 12 / rec.price * 100).toFixed(1) + '%' : '—'} (gross)</div>
-      <div class="card"><h3>Buy &amp; Hold</h3>Discount to Zestimate ${rec.zestimate ? Math.round((1 - rec.price / rec.zestimate) * 100) + '%' : '—'}<br/>Equity cushion ${rec.zestimate ? fmt(rec.zestimate - rec.price) : '—'}</div>
-    </div>
-    <p class="muted" style="font-size:10px">Scenario figures are code-derived model estimates from Zillow data — not appraisals. Full diligence required.</p>
+  <h2>Value Gap &amp; Investment Scenarios</h2>
+  <div class="keep"><h3>Why it trades at a discount</h3>${prose?.discountWhy || '—'}</div>
+  <div class="keep"><h3>Why that is opportunity</h3>${prose?.discountOpp || '—'}</div>
+  <div class="cards">
+    <div class="card"><h3>Fix &amp; Flip</h3>ARV ${fmt(arvLow)}–${fmt(arvHigh)} (Zestimate ±10%)<br/>Rehab est. ${fmt(rehab)} (model heuristic)<br/>Gross spread ${fmt(rec.grossSpread ?? Math.max(0, (rec.zestimate || 0) - (rec.price || 0) - (rehab || 0)))}</div>
+    <div class="card"><h3>Rental</h3>Rent est. ${fmt(rec.rentZestimate)}/mo<br/>Annual tax est. ${fmt(rec.annualTaxEstimate)}<br/>Yield ≈ ${rec.rentZestimate ? (rec.rentZestimate * 12 / rec.price * 100).toFixed(1) + '%' : '—'} (gross)</div>
+    <div class="card"><h3>Buy &amp; Hold</h3>Discount to Zestimate ${discountPct != null ? discountPct + '%' : '—'}<br/>Equity cushion ${rec.gapToZestimate != null ? fmt(rec.gapToZestimate) : '—'}</div>
   </div>
+  <p class="muted" style="font-size:9.5pt">Scenario figures are code-derived model estimates from Zillow data — not appraisals. Full diligence required.</p>
 
-  <div class="page">
-    <h2>Risk &amp; Opportunity</h2>
-    <div class="cols">
-      <div class="col"><h3>Strengths</h3>${prose?.strengths || '—'}</div>
-      <div class="col"><h3>Risks</h3>${prose?.risks || '—'}</div>
-    </div>
-    <h2>Verdict</h2>
-    <p>${prose?.verdict || '—'}</p>
-    <div class="disc">Disclaimer: This brief is informational only, generated from public listing data. It is not investment advice. Independent due diligence, inspection, and title review are required before any offer.</div>
-  </div>
+  <h2>Risk &amp; Opportunity</h2>
+  <div class="keep"><h3>Strengths</h3>${prose?.strengths || '—'}</div>
+  <div class="keep"><h3>Risks</h3>${prose?.risks || '—'}</div>
+  <div class="keep"><h2>Verdict</h2><p>${prose?.verdict || '—'}</p>${prose?.profiles || ''}</div>
+  <div class="disc">Disclaimer: This brief is informational only, generated from public listing data. It is not investment advice. Independent due diligence, inspection, and title review are required before any offer.</div>
 
-  <div class="page">
-    <h2>Next Step</h2>
-    <p>This brief is one of the opportunities we flagged in ${rec.city} this month. If this analysis is useful, we deliver briefs like this on demand.</p>
-    <p><strong>Starter — $199/mo:</strong> weekly decision-ready briefs for ${rec.city}. Self-serve, cancel any month, keep every brief.</p>
-    <p><a href="https://apexrealtyscouts.com/checkout/starter">→ apexrealtyscouts.com/checkout/starter</a></p>
-    <p class="muted">No call. No pitch. Everything runs over email.</p>
-  </div>
+  <h2>Next Step</h2>
+  <p>This brief is one of the opportunities we flagged in ${rec.city} this month. If this analysis is useful, we deliver briefs like this on demand.</p>
+  <p><strong>Starter — $199/mo:</strong> weekly decision-ready briefs for ${rec.city}. Self-serve, cancel any month, keep every brief.</p>
+  <p><a href="https://apexrealtyscouts.com/checkout/starter">→ apexrealtyscouts.com/checkout/starter</a></p>
+  <p class="muted">No call. No pitch. Everything runs over email.</p>
 
   </body></html>`;
 }
@@ -232,25 +251,32 @@ async function main() {
   }
 
   const html = buildHtml(rec, prose, lead);
-  const qaErrors = qaGate(rec, prose, html);
-  if (qaErrors.length) {
-    console.error('QA GATE FAILED:');
-    for (const e of qaErrors) console.error('  ✗', e);
-    process.exit(3);
-  }
-  console.log('QA gate: PASS (' + (Object.values(prose).filter(Boolean).length || 0) + ' prose blocks, ' + (rec.comps || []).length + ' comps)');
 
   const browser = await puppeteer.launch({ headless: true, args: ['--no-sandbox'] });
   const page = await browser.newPage();
   await page.setContent(html, { waitUntil: 'networkidle0' });
   await sleep(500);
+  const contentHeight = await page.evaluate(() => document.body.scrollHeight).catch(() => 0);
   const slug = `${rec.street.replace(/[^a-zA-Z0-9]+/g, '_')}_${rec.city}_${rec.state}`;
   const pdfPath = path.join(out, `Apex_Brief_${slug}.pdf`);
   await page.pdf({ path: pdfPath, format: 'Letter', printBackground: true });
   await browser.close();
 
-  const stat = fs.statSync(pdfPath);
-  console.log(`✅ ${pdfPath} (${(stat.size / 1024 / 1024).toFixed(2)} MB)`);
+  // page count + fill ratio (usable height per Letter page ≈ 1056px minus ~100px margins)
+  const pdf = fs.readFileSync(pdfPath);
+  const pages = (pdf.toString('latin1').match(/\/Type\s*\/Page[^s]/g) || []).length;
+  const usablePerPage = 1056 - 110;
+  const fillRatio = pages ? contentHeight / (pages * usablePerPage) : 0;
+  const pdfInfo = { pages, fillRatio, sizeMB: pdf.length / 1024 / 1024 };
+
+  const qaErrors = qaGate(rec, prose, html, pdfInfo);
+  if (qaErrors.length) {
+    console.error('QA GATE FAILED:');
+    for (const e of qaErrors) console.error('  ✗', e);
+    process.exit(3);
+  }
+  console.log(`QA gate: PASS (${pdfInfo.pages} pages, fill ${(pdfInfo.fillRatio * 100).toFixed(0)}%, ${pdfInfo.sizeMB.toFixed(2)} MB, ${(rec.comps || []).length} comps)`);
+  console.log(`✅ ${pdfPath}`);
 }
 
 main().catch(e => { console.error('FATAL:', e.message); process.exit(1); });

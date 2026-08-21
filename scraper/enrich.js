@@ -29,14 +29,25 @@ function extractFromSSR(nextData) {
   if (!prop) return null;
   const rf = prop.resoFacts || {};
   const photoUrls = [];
-  for (const src of [prop.responsivePhotos, prop.originalPhotos, prop.carouselPhotos]) {
+  const CAPTION_FILTER = /concept|render|floor\s?plan|virtual tour|artist/i;
+  const largestUrl = (p) => {
+    // prefer the biggest variant in mixedSources, then explicit url
+    const ms = p?.mixedSources;
+    const jpeg = ms?.jpeg || ms?.webp || [];
+    if (Array.isArray(jpeg) && jpeg.length) {
+      const sorted = [...jpeg].sort((a, b) => (b.width || 0) - (a.width || 0));
+      if (sorted[0]?.url) return sorted[0].url;
+    }
+    return typeof p?.url === 'string' && p.url.startsWith('http') ? p.url
+         : typeof p?.highRes === 'string' && p.highRes.startsWith('http') ? p.highRes : null;
+  };
+  for (const src of [prop.originalPhotos, prop.responsivePhotos, prop.carouselPhotos]) {
     if (!Array.isArray(src)) continue;
     for (const p of src) {
       if (typeof p === 'string') { photoUrls.push(p); continue; }
-      const u = (typeof p.url === 'string' && p.url.startsWith('http')) ? p.url
-              : (typeof p.highRes === 'string' && p.highRes.startsWith('http')) ? p.highRes
-              : p?.mixedSources?.jpeg?.at(-1)?.url || p?.mixedSources?.webp?.at(-1)?.url;
-      if (typeof u === 'string' && u.startsWith('http') && !photoUrls.includes(u)) photoUrls.push(u);
+      if (typeof p.caption === 'string' && CAPTION_FILTER.test(p.caption)) continue; // marketing renders out
+      const u = largestUrl(p);
+      if (u && !photoUrls.includes(u)) photoUrls.push(u);
     }
     if (photoUrls.length >= 8) break;
   }

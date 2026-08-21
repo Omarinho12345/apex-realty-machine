@@ -133,9 +133,10 @@ Automated checks (script, not eyeballs), brief is BLOCKED on any failure:
 4. **Encoding scan:** no replacement chars, no stray digits adjacent to dashes
    ("Confidential 4 For" pattern).
 5. **Link check:** Zillow URL present and returns HTTP 200.
-6. **Completeness:** all 7 pages render; no empty required field prints as
+6. **Completeness:** all sections render; no empty required field prints as
    "None"/"null"/"undefined" — omit the row instead.
-7. **File check:** PDF ≤ 5 MB, opens, page count 5–7.
+7. **File check:** PDF ≤ 5 MB, opens, page count 4–6, no page under 40%
+   content height (see §9.1).
 
 If any check fails twice in a row for the same property → escalate to the boss
 with the JSON and failure reason; do not ship a "best effort" brief.
@@ -145,3 +146,53 @@ with the JSON and failure reason; do not ship a "best effort" brief.
 - Filename: `Apex_Brief_{Street}_{City}_{ST}.pdf` (underscores, no spaces).
 - Sent as an email attachment per the reply-handling protocol ("send it" path),
   same thread, within hours. Body stays 4 lines max — the brief does the talking.
+
+## 9. RENDER RULES v2 — LAYOUT, IMAGES, MOBILE (learned from the Austin brief)
+
+These fix the three failure modes of the first generated brief: half-empty
+pages, pixelated photos, and hard-to-read-on-phone type.
+
+### 9.1 Pagination — no forced page breaks
+
+- NEVER insert a page break between sections. Content flows continuously.
+- Only rule: a section must not split mid-block — use `break-inside: avoid`
+  on tables, photo pairs, scenario cards, and the verdict box.
+- Target: **5 pages total, no page less than ~60% full.** QA gate check #7
+  becomes: page count 4–6 AND no page under 40% content height → block.
+- Photos are never alone on a page — they sit directly under the section prose
+  they support.
+
+### 9.2 Images — resolution and selection
+
+- Always request Zillow's large variant (~1536px wide) of each photo URL, never
+  the thumbnail. Never upscale: if the source is < 800px wide, drop the photo.
+- Render photos at ≤ half page width in pairs → effective 2× DPI, no pixelation.
+- EXCLUDE any image with embedded text, floor plans, or third-party concept
+  renders (marketing images with captions crop badly and read as clutter).
+  Keep: real exterior/interior photos and aerial/lot shots only. 3–5 total.
+- Compress to keep PDF ≤ 5 MB.
+
+### 9.3 Mobile readability — one PDF serves desktop + phone
+
+- Letter portrait stays; readability comes from type, not page size.
+- Body text ≥ 11pt, table text ≥ 10pt, line-height ≥ 1.45.
+- Single-column layout everywhere except the two-table Property Overview.
+  The Value Gap "why discount / why opportunity" pair stacks vertically.
+- Full-width tables; no element narrower than 45% of page width except paired
+  photos.
+
+### 9.4 Data formatting polish
+
+- Humanize every enum: `FOR_SALE` → "For Sale", `SINGLE_FAMILY` → "Single
+  Family". A raw underscore anywhere in rendered output → QA block (add to
+  spacing scan regex: `[A-Z]_[A-Z]`).
+- Comps: label by street name (e.g. "Arnold Dr"), never bare house number.
+  Include actual sale date per comp; if the tool JSON lacks dates, drop the
+  "Sold" recency column entirely — never print "recent" as a value.
+- When all comps sit inside a ~$10/sqft band, replace the bar chart with a
+  one-line range strip: "Comps: $230–239/sqft · Subject: $235/sqft as-is."
+  Bar charts only when the spread is ≥ 15% (otherwise equal-height bars add
+  noise, not signal).
+- Cover page: hero photo + a key-stats strip beneath it (List price · $/sqft ·
+  Beds/Baths · Sqft · DOM · Discount-to-Zestimate %). The cover alone should
+  tell the story. No cover page that is one photo and white space.
