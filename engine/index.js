@@ -186,11 +186,14 @@ async function testSend(to, inboxIdx = 1) {
 }
 
 // --- reply agent commands ---------------------------------------------------
-// watch-queue: poll inboxes (Tier-0 rails run) + print the reply queue as JSON (for the cron agent).
+// watch-queue: poll inboxes (Tier-0 rails run) + write the reply queue to state/queue-dump.json
+// (stdout stays clean for the cron agent — watcher logs would pollute inline JSON).
 async function watchQueue() {
   const r = await pollAll();
   const q = queue.list();
-  console.log(JSON.stringify({ poll: r, queued: q.length, items: q }, null, 1));
+  const dump = { poll: r, queued: q.length, items: q };
+  fs.writeFileSync(path.join(config.root, 'state', 'queue-dump.json'), JSON.stringify(dump, null, 1));
+  console.log(`Poll done. Queue: ${q.length} item(s) → state/queue-dump.json`);
 }
 // drafts: list reply drafts awaiting approval.
 function listDrafts() {
@@ -228,6 +231,13 @@ async function sendReplyDraft(draftFile) {
   console.log(`✅ Reply sent from ${inbox.addr} to ${draft.to} — messageId ${id}`);
 }
 
+// queue-drop <id>: remove a processed item (after escalation/drop). Drafted items stay
+// until send-reply sends them (it pops on success).
+function queueDrop(id) {
+  const item = queue.pop(id);
+  console.log(item ? `Dropped queue item ${id}` : `No queue item ${id}`);
+}
+
 (async () => {
   switch (cmd) {
     case 'dry-run': await dryRun(); break;
@@ -239,6 +249,10 @@ async function sendReplyDraft(draftFile) {
     }
     case 'watch-queue': await watchQueue(); break;
     case 'drafts': listDrafts(); break;
+    case 'queue-drop':
+      if (!arg) { console.error('usage: node index.js queue-drop <id>'); process.exit(1); }
+      queueDrop(arg);
+      break;
     case 'send-reply':
       if (!arg) { console.error('usage: node index.js send-reply <draftFile>'); process.exit(1); }
       await sendReplyDraft(arg);
@@ -252,6 +266,6 @@ async function sendReplyDraft(draftFile) {
       await testSend(arg, process.argv[4]);
       break;
     default:
-      console.log('usage: node index.js <dry-run|send-due|watch|watch-queue|drafts|send-reply <draft>|import-leads <csv>|test-send <to> [inbox#]>');
+      console.log('usage: node index.js <dry-run|send-due|watch|watch-queue|drafts|queue-drop <id>|send-reply <draft>|import-leads <csv>|test-send <to> [inbox#]>');
   }
 })().catch((e) => { console.error(e); process.exit(1); });

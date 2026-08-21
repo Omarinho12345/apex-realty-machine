@@ -84,6 +84,7 @@ async function pollInbox(inbox) {
     const lock = await client.getMailboxLock('INBOX');
     try {
       const since = new Date(Date.now() - 14 * 24 * 3600 * 1000);
+      const processedUids = [];
       for await (const msg of client.fetch({ seen: false, since }, { envelope: true, source: true })) {
         let source = '';
         try { source = msg.source ? msg.source.toString('utf8') : ''; } catch { source = ''; }
@@ -92,13 +93,14 @@ async function pollInbox(inbox) {
         const subject = env.subject || '';
         const ourAddrs = config.inboxes.map((i) => i.addr.toLowerCase());
         const isOurOwn = ourAddrs.includes(from.toLowerCase());
-        if (isOurOwn) { await client.messageFlagsAdd(msg.uid, ['\\Seen'], { uid: true }).catch(() => {}); continue; }
+        if (isOurOwn) { processedUids.push(msg.uid); continue; }
 
         const kind = classify({ from, subject, source });
         const leadEmail = from.toLowerCase();
         const db = state.load();
         const lead = Object.values(db.leads).find((l) => l.email === leadEmail);
 
+        // Bounce NDRs arrive FROM mailer-daemon (never a lead) — handle BEFORE the spam wall.
         if (kind === 'bounce') {
           const victim = extractRecipient(source + ' ' + subject) || '';
           found.bounces.push({ from: inbox.addr, victim, subject: subject.slice(0, 80) });
@@ -109,7 +111,20 @@ async function pollInbox(inbox) {
           db.bounces[state.todayKey()][domain] = (db.bounces[state.todayKey()][domain] || 0) + 1;
           state.save();
           await alert(`💥 BOUNCE (${inbox.addr}): ${victim || 'unknown'} — suppressed. Day bounce count: ${db.bounces[state.todayKey()].total}`);
-        } else if (kind === 'legal') {
+          processedUids.push(msg.uid);
+          continue;
+        }
+
+        // SPAM WALL: unknown senders are almost always junk (the inboxes get hammered
+        // with targeted "Johan, ..." spam). Replies only matter from KNOWN leads — never
+        // queue, never alert, never send confirmations to non-leads.
+        if (!lead) {
+          console.log(`[watcher] ignoring non-lead mail from ${leadEmail} (${subject.slice(0, 60)})`);
+          processedUids.push(msg.uid);
+          continue;
+        }
+
+        if (kind === 'legal') {
           found.legals++;
           suppressLead(leadEmail, 'legal');
           await alert(`⚖️ LEGAL/ANGER from ${leadEmail} — suppressed, NO reply. Subject: ${subject.slice(0, 80)}`);
@@ -131,26 +146,30 @@ async function pollInbox(inbox) {
             id: `${inbox.addr}:${msg.uid}`, inbox: inbox.addr, from: leadEmail, subject,
             snippet: snippetOf(source, 1200), date: env.date || new Date().toISOString(),
             threadId: env.messageId || null, category: 'referral', isSendIt: false,
-            leadEmail,
+            leadEmail, knownLead: true,
             lead: lead ? { first: lead.first, company: lead.company, city: lead.city, title: lead.title } : null,
           });
-          await alert(`📬 REFERRAL from ${leadEmail} — names another contact. Subject: ${subject.slice(0, 80)}`);
+          await alert(`📬 REFERRAL from ${lead.first + ' ' + (lead.company || '')} — names another contact. Subject: ${subject.slice(0, 80)}`);
         } else {
           const snip = snippetOf(source, 1200);
           const isSendIt = SEND_IT_RE.test(snip);
           found.replies.push({ inbox: inbox.addr, from: leadEmail, subject, snippet: snip.slice(0, 300) });
-          if (lead) { lead.stage = 'REPLIED'; lead.repliedAt = new Date().toISOString(); }
+          lead.stage = 'REPLIED'; lead.repliedAt = new Date().toISOString();
           queue.push({
             id: `${inbox.addr}:${msg.uid}`, inbox: inbox.addr, from: leadEmail, subject,
             snippet: snip, date: env.date || new Date().toISOString(),
             threadId: env.messageId || null, category: isSendIt ? 'sendit' : 'other', isSendIt,
-            leadEmail,
+            leadEmail, knownLead: true,
             lead: lead ? { first: lead.first, company: lead.company, city: lead.city, title: lead.title } : null,
           });
           state.save();
-          await alert(`📬 REPLY from ${lead ? lead.first + ' ' + (lead.company || '') : leadEmail}${isSendIt ? ' — "SEND IT" 🎯' : ''}\nSubject: ${subject}\nSnippet: ${snip.slice(0, 300)}`);
+          await alert(`📬 REPLY from ${lead.first + ' ' + (lead.company || '')}${isSendIt ? ' — "SEND IT" 🎯' : ''}\nSubject: ${subject}\nSnippet: ${snip.slice(0, 300)}`);
         }
-        await client.messageFlagsAdd(msg.uid, ['\\Seen'], { uid: true }).catch(() => {});
+        processedUids.push(msg.uid);
+      }
+      // Batch-mark seen AFTER the fetch loop — per-message flagsAdd mid-stream stalls imapflow.
+      if (processedUids.length) {
+        await client.messageFlagsAdd(processedUids, ['\\Seen'], { uid: true }).catch(() => {});
       }
     } finally {
       lock.release();
