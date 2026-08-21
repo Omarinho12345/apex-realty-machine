@@ -199,11 +199,46 @@ async function main() {
     args: ['--start-maximized', '--disable-blink-features=AutomationControlled', '--no-sandbox'],
   });
   const page = await browser.newPage();
+  // Capture the page's own comps/price-history XHRs (Zillow-scoped to this property) as
+  // a preferred comps source — works even when the search API is rate-limited.
+  const pageComps = [];
+  page.on('response', async (res) => {
+    const u = res.url();
+    const ct = res.headers()['content-type'] || '';
+    if (ct.includes('json') && !/collector|px-cloud|analytics|sentry/i.test(u) && /pricehistory|comps|similar|sold/i.test(u)) {
+      try {
+        const body = await res.text();
+        if (/(comparableSales|compList|similarHomes|recentlySold)/i.test(body)) {
+          const j = JSON.parse(body);
+          const list = j?.comps || j?.similarHomes || j?.comparableSales || j?.results || [];
+          if (Array.isArray(list) && list.length) {
+            for (const c of list) {
+              const price = c.unformattedPrice ?? c.price ?? null;
+              const area = c.area ?? c.livingArea ?? null;
+              if (price && area) {
+                pageComps.push({
+                  street: c.addressStreet ?? c.streetAddress ?? '—',
+                  city: c.addressCity ?? c.city,
+                  price, beds: c.beds, baths: c.baths, area,
+                  ppsf: c.pricePerSquareFoot ?? Math.round(price / area),
+                  soldDate: c.soldDate ?? c.dateSoldString ?? c.dateSold ?? null,
+                });
+              }
+            }
+          }
+        }
+      } catch {}
+    }
+  });
   try {
     await page.goto(target, { waitUntil: 'domcontentloaded', timeout: 90000 });
     await sleep(4000);
     // If blocked, WAIT for the human to solve the captcha (visible window) — don't bail instantly.
-    const isDenied = () => page.evaluate(() => document.title.includes('denied')).catch(() => true);
+    // Timeout-guarded: page.evaluate can hang forever on a PX-blocked page.
+    const isDenied = () => Promise.race([
+      page.evaluate(() => document.title.includes('denied')).catch(() => true),
+      sleep(3000).then(() => true),
+    ]);
     if (await isDenied()) {
       console.log('Zillow block detected — 🧩 solve the captcha in the Chrome window (waiting up to 5 min)...');
       for (let i = 0; i < 150; i++) {
@@ -222,10 +257,28 @@ async function main() {
     const rec = extractFromSSR(ssr);
     if (!rec) { console.error('could not extract property data from page'); await browser.close(); process.exit(1); }
 
-    // sold comps (strict: real recent sales near the subject only)
-    const sold = await fetchSoldComps(page, rec.zip, rec.latitude, rec.longitude, rec.pricePerSqft);
-    rec.comps = sold.comps || [];
-    if (sold.err) console.log('  comps note:', sold.err);
+    // scroll to trigger lazy sections (similar homes / price history)
+    for (let i = 0; i < 8; i++) { await page.evaluate(() => window.scrollBy(0, 1200)).catch(() => {}); await sleep(600); }
+    await sleep(3000);
+
+    // sold comps: prefer the page's own Zillow-scoped comps (validated), else search API with retry
+    const validated = pageComps.filter(c => c.soldDate && c.price > 0 && c.area > 0 && c.ppsf);
+    if (validated.length >= 3) {
+      validated.sort((a, b) => (Math.abs(a.ppsf - rec.pricePerSqft) - Math.abs(b.ppsf - rec.pricePerSqft)));
+      rec.comps = validated.slice(0, 5);
+      console.log(`  comps from page data (${rec.comps.length})`);
+    } else {
+      let sold = { err: 'no attempt' };
+      for (let attempt = 1; attempt <= 4 && sold.err; attempt++) {
+        sold = await fetchSoldComps(page, rec.zip, rec.latitude, rec.longitude, rec.pricePerSqft);
+        if (sold.err) {
+          console.log(`  comps attempt ${attempt}/4: ${sold.err}`);
+          if (attempt < 4) await sleep(45000 * attempt); // 45s, 90s, 135s backoff
+        }
+      }
+      rec.comps = sold.comps || [];
+      if (sold.err) console.log('  comps note:', sold.err);
+    }
 
     fs.mkdirSync(opts.out, { recursive: true });
     const outFile = path.join(opts.out, `enriched_${rec.zpid}.json`);
