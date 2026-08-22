@@ -114,7 +114,7 @@ function buildHtml(rec, prose, lead) {
   const compRows = comps.map(c => `<tr><td>${c.street || '—'}</td><td>${fmt(c.price)}</td><td>${c.area ?? '—'}</td><td>$${c.ppsf ?? '—'}</td>${allDates ? `<td>${c.soldDate}</td>` : ''}</tr>`).join('');
   const compsSection = comps.length
     ? `<h2>Comparable Sales</h2>${compsVisual}
-       <table><tr><th>Address</th><th>Sold</th><th>Sqft</th><th>$/sqft</th>${allDates ? '<th>Sold</th>' : ''}</tr>${compRows}</table>
+       <table><tr><th>Address</th><th>Sold</th><th>Sqft</th><th>$/sqft</th>${allDates ? '<th>Sale Date</th>' : ''}</tr>${compRows}</table>
        <p style="font-size:11pt;color:#333"><strong>Takeaway:</strong> comps cluster at $${Math.min(...compPpsfs)}–$${Math.max(...compPpsfs)}/sqft vs subject at $${ppsf}/sqft as-is.</p>`
     : `<h2>Comparable Sales</h2><p>Comps unavailable for this property — figures omitted rather than estimated.</p>`;
 
@@ -180,7 +180,7 @@ function buildHtml(rec, prose, lead) {
       <tr><td>Living Area</td><td>${rec.sqft ? rec.sqft.toLocaleString() + ' sqft' : '—'}</td></tr>
       <tr><td>Price / Sqft</td><td>${ppsf ? '$' + ppsf : '—'}</td></tr>
       <tr><td>Rent Estimate</td><td>${rec.rentZestimate ? '$' + rec.rentZestimate.toLocaleString() + '/mo' : '—'}</td></tr>
-      <tr><td>Annual Taxes (est.)</td><td>${rec.annualTaxEstimate ? fmt(rec.annualTaxEstimate) : '—'}</td></tr>
+      ${rec.annualTax ? '<tr><td>Annual Taxes</td><td>' + fmt(rec.annualTax) + ' (public record)</td></tr>' : ''}
     </table></div>
   </div>
   <div class="keep"><h2>Condition Summary</h2><p>${prose?.condition || '—'}</p></div>
@@ -200,7 +200,8 @@ function buildHtml(rec, prose, lead) {
     <div class="muted" style="font-size:10pt">Zestimate ${fmt(rec.zestimate)} · Rent estimate ${fmt(rec.rentZestimate)}/mo · ${rec.pageViewCount ?? '—'} views · ${rec.favoriteCount ?? '—'} saves</div>
   </div>
 
-  <div class="keep">${compsSection}</div>
+  <!-- comps flow naturally (no .keep wrapper) — the table itself stays unbreakable, the chart/intro can sit with Market Context -->
+  ${compsSection}
 
   <h2>Value Gap &amp; Investment Scenarios</h2>
   <div class="keep"><h3>Why it trades at a discount</h3>${prose?.discountWhy || '—'}</div>
@@ -216,13 +217,14 @@ function buildHtml(rec, prose, lead) {
   <div class="keep"><h3>Strengths</h3>${prose?.strengths || '—'}</div>
   <div class="keep"><h3>Risks</h3>${prose?.risks || '—'}</div>
   <div class="keep"><h2>Verdict</h2><p>${prose?.verdict || '—'}</p>${prose?.profiles || ''}</div>
-  <div class="disc">Disclaimer: This brief is informational only, generated from public listing data. It is not investment advice. Independent due diligence, inspection, and title review are required before any offer.</div>
 
   <h2>Next Step</h2>
   <p>This brief is one of the opportunities we flagged in ${rec.city} this month. If this analysis is useful, we deliver briefs like this on demand.</p>
   <p><strong>Starter — $199/mo:</strong> weekly decision-ready briefs for ${rec.city}. Self-serve, cancel any month, keep every brief.</p>
   <p><a href="https://apexrealtyscouts.com/checkout/starter">→ apexrealtyscouts.com/checkout/starter</a></p>
   <p class="muted">No call. No pitch. Everything runs over email.</p>
+
+  <div class="disc">Disclaimer: This brief is informational only, generated from public listing data. It is not investment advice. Independent due diligence, inspection, and title review are required before any offer.</div>
 
   </body></html>`;
 }

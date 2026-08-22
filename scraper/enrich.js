@@ -36,6 +36,7 @@ function extractFromSSR(nextData, expectedZpid = null) {
   if (!prop) return null;
   const rf = prop.resoFacts || {};
   const photoUrls = [];
+  const photoCaps = {}; // url → caption, collected across ALL sources (strings carry no caption)
   const CAPTION_FILTER = /concept|render|floor\s?plan|virtual tour|artist/i;
   const largestUrl = (p) => {
     // prefer the biggest variant in mixedSources, then explicit url
@@ -48,10 +49,25 @@ function extractFromSSR(nextData, expectedZpid = null) {
     return typeof p?.url === 'string' && p.url.startsWith('http') ? p.url
          : typeof p?.highRes === 'string' && p.highRes.startsWith('http') ? p.highRes : null;
   };
-  for (const src of [prop.originalPhotos, prop.responsivePhotos, prop.carouselPhotos]) {
+  const allSources = [prop.originalPhotos, prop.responsivePhotos, prop.carouselPhotos];
+  // pass 1: index captions from object entries so string-only entries can be checked too
+  for (const src of allSources) {
     if (!Array.isArray(src)) continue;
     for (const p of src) {
-      if (typeof p === 'string') { photoUrls.push(p); continue; }
+      if (typeof p !== 'object' || p == null) continue;
+      const u = largestUrl(p);
+      if (u && typeof p.caption === 'string') photoCaps[u] = p.caption;
+    }
+  }
+  for (const src of allSources) {
+    if (!Array.isArray(src)) continue;
+    for (const p of src) {
+      if (typeof p === 'string') {
+        // string entries have no caption — but the same URL may carry one in another source
+        if (photoCaps[p] && CAPTION_FILTER.test(photoCaps[p])) continue;
+        if (!photoUrls.includes(p)) photoUrls.push(p);
+        continue;
+      }
       if (typeof p.caption === 'string' && CAPTION_FILTER.test(p.caption)) continue; // marketing renders out
       const u = largestUrl(p);
       if (u && !photoUrls.includes(u)) photoUrls.push(u);
@@ -142,6 +158,7 @@ function extractFromSSR(nextData, expectedZpid = null) {
     favoriteCount: prop.favoriteCount ?? null,
     sellingSoon: prop.sellingSoon ?? null,
     photos: photoUrls,
+    photoCaps: Object.keys(photoCaps).length ? photoCaps : undefined,
   };
 }
 
