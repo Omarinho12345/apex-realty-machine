@@ -73,6 +73,10 @@ async function sendMail(inbox, to, subject, body, opts = {}) {
     msg.inReplyTo = opts.threadId;
     msg.references = opts.threadId;
   }
+  if (opts.attach) {
+    msg.attachments = (Array.isArray(opts.attach) ? opts.attach : [opts.attach]).map((a) =>
+      typeof a === 'string' ? { path: a } : a);
+  }
   const info = await transport.sendMail(msg);
   return info.messageId;
 }

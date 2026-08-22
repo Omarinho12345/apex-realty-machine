@@ -221,7 +221,7 @@ async function sendReplyDraft(draftFile) {
   const toLower = String(draft.to || '').toLowerCase();
   if (db.suppressed.includes(toLower)) { console.error(`REFUSED: ${toLower} is suppressed (${db.leads[toLower] && db.leads[toLower].suppressReason || 'bounce/optout'})`); process.exit(1); }
   const inbox = config.inboxes.find((i) => i.addr === draft.inbox) || config.inboxes[0];
-  const id = await sender.sendMail(inbox, draft.to, draft.subject, draft.body, { fromName: 'Johan', threadId: draft.threadId || undefined });
+  const id = await sender.sendMail(inbox, draft.to, draft.subject, draft.body, { fromName: 'Johan', threadId: draft.threadId || undefined, attach: draft.attach });
   draft.status = 'sent';
   draft.sentAt = new Date().toISOString();
   draft.messageId = id;
