@@ -24,7 +24,7 @@ const LEGAL_RE = /\b(legal action|can[- ]?spam|canspam|gdpr|attorney|lawyer|sue(
 const REFERRAL_RE = /(for|please|reach|contact|email).{0,60}@[a-z0-9.-]+\.[a-z]{2,}/i;
 const FOREIGN_EMAIL_RE = /[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/i;
 const CIVIL_RE = /\b(thanks|thank you|appreciate|please|sorry|kind regards)\b/i;
-const SEND_IT_RE = /\b(send it|send it over|yes|sure|interested|go ahead)\b/i;
+const SEND_IT_RE = /\b(send it|send it over|send (me )?(the )?brief|yes please|yes|sure|interested|i'?m in|let me see|would love|free brief|want (the )?brief|give me (the )?brief|go ahead|sounds good|looks? good|deal)\b/i;
 
 // decode quoted-printable (Gmail/Outlook quote blocks) — soft breaks (=CRLF) and =XX escapes.
 // Without this, regexes see split lines like 'research@apexrealtyintel.co' + 'm> wrote:'
