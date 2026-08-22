@@ -54,9 +54,10 @@ function qaGate(rec, prose, html, pdfInfo) {
   // 5. link check
   if (!fullUrl || !/zillow\.com/.test(fullUrl)) errors.push('missing Zillow link');
   // 6. completeness
-  for (const k of ['price', 'beds', 'baths', 'sqft', 'zestimate', 'street', 'city', 'state', 'zip']) {
+  for (const k of ['price', 'beds', 'baths', 'sqft', 'street', 'city', 'state', 'zip']) {
     if (rec[k] == null) errors.push(`missing required field: ${k}`);
   }
+  if (rec.zestimate == null && rec.compReference == null) errors.push('missing value reference (zestimate or compReference)');
   if (/None|null|undefined/i.test(textOnly)) errors.push('null/None leaked into output');
   // 6b. comps credibility: every comp MUST be a provable sale (sold date or Zillow's RECENTLY_SOLD flag)
   if (Array.isArray(rec.comps) && rec.comps.length) {
@@ -77,11 +78,15 @@ function qaGate(rec, prose, html, pdfInfo) {
 // ---------------- HTML TEMPLATE (deterministic; flowing layout per §9) ----------------
 function buildHtml(rec, prose, lead) {
   const ppsf = rec.pricePerSqft ?? (rec.price && rec.sqft ? Math.round(rec.price / rec.sqft) : null);
-  const arvLow = rec.arvLow ?? (rec.zestimate ? Math.round(rec.zestimate * 0.9) : null);
-  const arvHigh = rec.arvHigh ?? (rec.zestimate ? Math.round(rec.zestimate * 1.1) : null);
+  // value reference: real Zestimate when available, else the comp-derived reference
+  // (set by enrich when Zillow has no Zestimate for the property — labeled honestly).
+  const reference = rec.zestimate ?? rec.compReference;
+  const refLabel = rec.zestimate ? 'Zestimate reference range' : 'Comps-derived reference range';
+  const arvLow = rec.arvLow ?? (reference ? Math.round(reference * 0.9) : null);
+  const arvHigh = rec.arvHigh ?? (reference ? Math.round(reference * 1.1) : null);
   const rehab = rec.rehabEstimate ?? (rec.sqft ? Math.max(5000, Math.round((rec.sqft * 12) / 500) * 500) : null);
   const dom = rec.daysOnZillow ?? '—';
-  const discountPct = rec.discountPct ?? (rec.zestimate && rec.price ? Math.round((1 - rec.price / rec.zestimate) * 1000) / 10 : null);
+  const discountPct = rec.discountPct ?? (reference && rec.price ? Math.round((1 - rec.price / reference) * 1000) / 10 : null);
 
   const comps = (rec.comps || []).slice(0, 5);
   const compPpsfs = comps.map(c => c.ppsf).filter(Boolean);
@@ -131,8 +136,8 @@ function buildHtml(rec, prose, lead) {
     : `<h2>Comparable Sales</h2><p>Comps unavailable for this property — figures omitted rather than estimated.</p>`;
 
   const photo = (u) => u ? `<img src="${u}" style="width:100%;height:auto;border-radius:4px"/>` : '';
-  const hero = rec.photos?.[0] ? photo(hiRes(rec.photos[0])) : '';
-  const grid = (rec.photos || []).slice(1, 5).map((p, i) =>
+  const hero = rec.photos?.[0] ? `<img src="${hiRes(rec.photos[0])}" style="width:100%;height:4.4in;object-fit:cover;object-position:center;border-radius:4px"/>` : '';
+  const grid = (rec.photos || []).slice(1, 3).map((p, i) =>
     `<div style="width:48%;${i % 2 === 0 ? 'margin-right:4%' : ''};break-inside:avoid;margin-bottom:8px">${photo(hiRes(p))}</div>`).join('');
 
   return `<!DOCTYPE html><html><head><meta charset="utf-8"><style>
@@ -168,7 +173,8 @@ function buildHtml(rec, prose, lead) {
       <div class="stat"><b>${ppsf ? '$' + ppsf : '—'}</b>$/sqft</div>
       <div class="stat"><b>${rec.beds ?? '—'} bd / ${rec.baths ?? '—'} ba</b>${rec.sqft ? rec.sqft.toLocaleString() + ' sqft' : ''}</div>
       <div class="stat"><b>${dom}</b>Days on market</div>
-      <div class="stat"><b>${discountPct != null ? discountPct + '%' : '—'}</b>Below Zestimate</div>
+      <div class="stat"><b>${rec.rentZestimate ? '$' + rec.rentZestimate.toLocaleString() + '/mo' : '—'}</b>Rent estimate</div>
+      <div class="stat"><b>${discountPct != null ? discountPct + '%' : '—'}</b>Below ${rec.zestimate ? 'Zestimate' : 'reference'}</div>
     </div>
   </div>
 
@@ -209,7 +215,7 @@ function buildHtml(rec, prose, lead) {
     </table>
     <h2>Market Context</h2>
     <p>${prose?.market || '—'}</p>
-    <div class="muted" style="font-size:10pt">Zestimate ${fmt(rec.zestimate)} · Rent estimate ${fmt(rec.rentZestimate)}/mo · ${rec.pageViewCount ?? '—'} views · ${rec.favoriteCount ?? '—'} saves</div>
+    <div class="muted" style="font-size:10pt">${rec.zestimate ? `Zestimate ${fmt(rec.zestimate)} · ` : ''}Rent estimate ${fmt(rec.rentZestimate)}/mo · ${rec.pageViewCount ?? '—'} views · ${rec.favoriteCount ?? '—'} saves</div>
   </div>
 
   <!-- comps flow naturally (no .keep wrapper) — the table itself stays unbreakable, the chart/intro can sit with Market Context -->
@@ -219,9 +225,9 @@ function buildHtml(rec, prose, lead) {
   <div class="keep"><h3>Why it trades at a discount</h3>${prose?.discountWhy || '—'}</div>
   <div class="keep"><h3>Why that is opportunity</h3>${prose?.discountOpp || '—'}</div>
   <div class="cards">
-    <div class="card"><h3>Fix &amp; Flip</h3>Zestimate reference range ${fmt(arvLow)}–${fmt(arvHigh)} (not an ARV)<br/>Rehab: placeholder ${fmt(rehab)} — contractor bid required<br/>Equity cushion ${rec.gapToZestimate != null ? fmt(rec.gapToZestimate) : '—'}</div>
+    <div class="card"><h3>Fix &amp; Flip</h3>${refLabel} ${fmt(arvLow)}–${fmt(arvHigh)} (not an ARV)<br/>Rehab: placeholder ${fmt(rehab)} — contractor bid required<br/>Equity cushion ${rec.gapToZestimate != null ? fmt(rec.gapToZestimate) : '—'}</div>
     <div class="card"><h3>Rental</h3>Rent est. ${fmt(rec.rentZestimate)}/mo<br/>Tax rate ${rec.propertyTaxRatePct ? rec.propertyTaxRatePct + '%' : '—'}${rec.annualTax ? ' · taxes ' + fmt(rec.annualTax) : ''}<br/>Yield ≈ ${rec.rentZestimate ? (rec.rentZestimate * 12 / rec.price * 100).toFixed(1) + '%' : '—'} (gross)</div>
-    <div class="card"><h3>Buy &amp; Hold</h3>Discount to Zestimate ${discountPct != null ? discountPct + '%' : '—'}<br/>Equity cushion ${rec.gapToZestimate != null ? fmt(rec.gapToZestimate) : '—'}</div>
+    <div class="card"><h3>Buy &amp; Hold</h3>Discount to ${rec.zestimate ? 'Zestimate' : 'reference'} ${discountPct != null ? discountPct + '%' : '—'}<br/>Equity cushion ${rec.gapToZestimate != null ? fmt(rec.gapToZestimate) : '—'}</div>
   </div>
   <p class="muted" style="font-size:9.5pt">Scenario figures are code-derived model estimates from Zillow data — not appraisals. Full diligence required.</p>
 
@@ -244,30 +250,33 @@ function buildHtml(rec, prose, lead) {
 async function main() {
   const args = process.argv.slice(2);
   let enrichedFile = null, proseFile = null, out = '.', lead = 'there', noOcr = false;
+  const opts = {};
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--prose') proseFile = args[++i];
     else if (args[i] === '--out') out = args[++i];
     else if (args[i] === '--lead') lead = args[++i];
     else if (args[i] === '--no-ocr') noOcr = true;
+    else if (args[i] === '--photos-dir') opts.photosDir = args[++i];
     else if (!enrichedFile) enrichedFile = args[i];
   }
   if (!enrichedFile) { console.error('usage: node brief-gen.js <enriched.json> [--prose prose.json] [--lead "Name"]'); process.exit(1); }
   const rec = JSON.parse(fs.readFileSync(enrichedFile, 'utf8'));
   const prose = proseFile ? JSON.parse(fs.readFileSync(proseFile, 'utf8')) : {};
   // code-computed derived fields (deterministic; prose may cite them — QA cross-checks them)
-  if (rec.zestimate && rec.price) {
-    rec.gapToZestimate = rec.zestimate - rec.price;
-    rec.discountPct = Math.round((1 - rec.price / rec.zestimate) * 1000) / 10;
+  const reference = rec.zestimate ?? rec.compReference;
+  if (reference && rec.price) {
+    rec.gapToZestimate = reference - rec.price;
+    rec.discountPct = Math.round((1 - rec.price / reference) * 1000) / 10;
   }
   if (rec.sqft) rec.rehabEstimate = Math.max(5000, Math.round((rec.sqft * 12) / 500) * 500);
-  if (rec.zestimate) { rec.arvLow = Math.round(rec.zestimate * 0.9); rec.arvHigh = Math.round(rec.zestimate * 1.1); }
+  if (reference) { rec.arvLow = Math.round(reference * 0.9); rec.arvHigh = Math.round(reference * 1.1); }
   if (rec.gapToZestimate != null && rec.rehabEstimate != null) rec.grossSpread = Math.max(0, rec.gapToZestimate - rec.rehabEstimate);
 
   // photos → base64 data URIs (local files next to the enriched json or ./enriched_photos)
   // OCR GATE (§9.2): any photo containing legible text or diagrams (marketing renders,
   // floor plans, watermarked composites) is dropped — caption metadata can't catch
   // caption-less string-URL entries, OCR can. Windows.Media.Ocr via ocr-check.ps1.
-  const photosDir = path.join(path.dirname(enrichedFile), 'enriched_photos');
+  const photosDir = path.join(path.dirname(enrichedFile), opts.photosDir || 'enriched_photos');
   if (fs.existsSync(photosDir)) {
     const { execFileSync } = require('child_process');
     const ocrPs1 = path.join(__dirname, 'ocr-check.ps1');
