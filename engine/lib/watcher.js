@@ -85,6 +85,7 @@ async function pollInbox(inbox) {
     try {
       const since = new Date(Date.now() - 14 * 24 * 3600 * 1000);
       const processedUids = [];
+      const junkUids = []; // non-lead mail → moved to Spam folder so the inbox stays clean
       for await (const msg of client.fetch({ seen: false, since }, { envelope: true, source: true })) {
         let source = '';
         try { source = msg.source ? msg.source.toString('utf8') : ''; } catch { source = ''; }
@@ -103,15 +104,25 @@ async function pollInbox(inbox) {
         // Bounce NDRs arrive FROM mailer-daemon (never a lead) — handle BEFORE the spam wall.
         if (kind === 'bounce') {
           const victim = extractRecipient(source + ' ' + subject) || '';
-          found.bounces.push({ from: inbox.addr, victim, subject: subject.slice(0, 80) });
-          if (victim) suppressLead(victim, 'bounce');
-          db.bounces[state.todayKey()] = db.bounces[state.todayKey()] || { total: 0 };
-          db.bounces[state.todayKey()].total = (db.bounces[state.todayKey()].total || 0) + 1;
-          const domain = victim.split('@')[1] || 'unknown';
-          db.bounces[state.todayKey()][domain] = (db.bounces[state.todayKey()][domain] || 0) + 1;
-          state.save();
-          await alert(`💥 BOUNCE (${inbox.addr}): ${victim || 'unknown'} — suppressed. Day bounce count: ${db.bounces[state.todayKey()].total}`);
-          processedUids.push(msg.uid);
+          const dbHere = state.load();
+          const victimIsLead = !!dbHere.leads[victim];
+          if (victimIsLead) {
+            // REAL bounce: we sent to this lead. Count it, suppress, alert.
+            found.bounces.push({ from: inbox.addr, victim, subject: subject.slice(0, 80) });
+            if (victim) suppressLead(victim, 'bounce');
+            dbHere.bounces[state.todayKey()] = dbHere.bounces[state.todayKey()] || { total: 0 };
+            dbHere.bounces[state.todayKey()].total = (dbHere.bounces[state.todayKey()].total || 0) + 1;
+            const domain = victim.split('@')[1] || 'unknown';
+            dbHere.bounces[state.todayKey()][domain] = (dbHere.bounces[state.todayKey()][domain] || 0) + 1;
+            state.save();
+            await alert(`💥 BOUNCE (${inbox.addr}): ${victim} — suppressed. Day bounce count: ${dbHere.bounces[state.todayKey()].total}`);
+            processedUids.push(msg.uid);
+          } else {
+            // BACKSCATTER: NDR for an address we never emailed (spammers spoof our From).
+            // Not our bounce — do not count, do not suppress; junk it.
+            console.log(`[watcher] backscatter NDR ignored (${victim || 'unknown'}) — moved to Spam`);
+            junkUids.push(msg.uid);
+          }
           continue;
         }
 
@@ -119,8 +130,8 @@ async function pollInbox(inbox) {
         // with targeted "Johan, ..." spam). Replies only matter from KNOWN leads — never
         // queue, never alert, never send confirmations to non-leads.
         if (!lead) {
-          console.log(`[watcher] ignoring non-lead mail from ${leadEmail} (${subject.slice(0, 60)})`);
-          processedUids.push(msg.uid);
+          console.log(`[watcher] non-lead mail from ${leadEmail} → Spam (${subject.slice(0, 60)})`);
+          junkUids.push(msg.uid);
           continue;
         }
 
@@ -166,6 +177,15 @@ async function pollInbox(inbox) {
           await alert(`📬 REPLY from ${lead.first + ' ' + (lead.company || '')}${isSendIt ? ' — "SEND IT" 🎯' : ''}\nSubject: ${subject}\nSnippet: ${snip.slice(0, 300)}`);
         }
         processedUids.push(msg.uid);
+      }
+      // Junk moves AFTER the fetch loop (batch, same reason as the seen-flags).
+      if (junkUids.length) {
+        try {
+          await client.messageMove(junkUids, 'Spam', { uid: true });
+        } catch (e) {
+          // no Spam folder / move refused → at least stop re-processing it
+          await client.messageFlagsAdd(junkUids, ['\\Seen'], { uid: true }).catch(() => {});
+        }
       }
       // Batch-mark seen AFTER the fetch loop — per-message flagsAdd mid-stream stalls imapflow.
       if (processedUids.length) {
