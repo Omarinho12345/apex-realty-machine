@@ -17,7 +17,10 @@ function save(q) {
 }
 function push(item) {
   const q = load();
-  if (q.items.some((x) => x.id === item.id)) return item; // dedupe
+  if (q.items.some((x) => x.id === item.id)) return item; // dedupe by id
+  // also dedupe by conversation: same sender + same thread (UIDs change across folder moves)
+  const dup = q.items.find((x) => x.from === item.from && x.threadId && x.threadId === item.threadId);
+  if (dup) return dup;
   item.queuedAt = new Date().toISOString();
   q.items.push(item);
   save(q);

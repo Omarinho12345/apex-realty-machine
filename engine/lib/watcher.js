@@ -26,13 +26,29 @@ const FOREIGN_EMAIL_RE = /[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/i;
 const CIVIL_RE = /\b(thanks|thank you|appreciate|please|sorry|kind regards)\b/i;
 const SEND_IT_RE = /\b(send it|send it over|yes|sure|interested|go ahead)\b/i;
 
+// decode quoted-printable (Gmail/Outlook quote blocks) — soft breaks (=CRLF) and =XX escapes.
+// Without this, regexes see split lines like 'research@apexrealtyintel.co' + 'm> wrote:'
+// which defeats both the quote-cut and the own-address exclusion.
+function decodeQP(s) {
+  return String(s || '')
+    .replace(/=\r?\n/g, '')
+    .replace(/=([0-9A-Fa-f]{2})/g, (m, h) => String.fromCharCode(parseInt(h, 16)));
+}
+
 function classify({ from, subject, source }) {
   if (BOUNCE_FROM.test(from) || BOUNCE_SUBJECT.test(subject) || BOUNCE_BODY.test(source)) return 'bounce';
-  const text = String(subject + ' ' + source).slice(0, 3000);
+  const src = decodeQP(source);
+  const text = (subject + ' ' + src).slice(0, 3000);
   if (LEGAL_RE.test(text)) return 'legal';
   if (OPTOUT_RE.test(text)) return 'optout';
   if (OOO_RE.test(text)) return 'ooo';
-  if (REFERRAL_RE.test(text) && FOREIGN_EMAIL_RE.test(source)) return 'referral';
+  // Referral checks run on the BODY ONLY (headers stripped) — raw source contains
+  // 'Received: ... for <addr>' lines that false-positive the pattern on any real mail.
+  // A quoted original also embeds OUR OWN address — exclude our own from the foreign-email test.
+  const body = snippetOf(src, 1200);
+  const ourAddrs = config.inboxes.map((i) => i.addr.toLowerCase());
+  const foreignEmail = (body.match(FOREIGN_EMAIL_RE) || []).find((a) => !ourAddrs.includes(a.toLowerCase()));
+  if (REFERRAL_RE.test(subject + ' ' + body) && foreignEmail) return 'referral';
   return 'reply';
 }
 
@@ -50,9 +66,11 @@ function snippetOf(source, len = 400) {
   while (i < lines.length && !/^\s*$/.test(lines[i])) i++; // skip headers
   const body = [];
   for (; i < lines.length; i++) {
-    const ln = lines[i];
-    if (/^>/.test(ln) || /^On .+ wrote:$/i.test(ln) || /^_{3,}|^-{3,}/.test(ln)) break;
-    body.push(ln.trim());
+    const ln = lines[i].trim();
+    // quoted-history cut: ">" quotes, "On ... wrote:" (Gmail/Outlook), signatures, MIME parts
+    if (/^>/.test(ln) || /^On .+ wrote:/i.test(ln) || /^-{2,}$/.test(ln)) break;
+    if (/^(--[a-z0-9]+$|Content-(Type|Transfer-Encoding):|MIME-Version:)/i.test(ln)) continue;
+    body.push(ln);
   }
   return body.join(' ').replace(/\s+/g, ' ').trim().slice(0, len);
 }
@@ -81,9 +99,70 @@ async function pollInbox(inbox) {
   const found = { replies: [], bounces: [], optouts: 0, ooos: 0, legals: 0, referrals: 0 };
   try {
     await client.connect();
+    // index known leads + our sent thread ids ONCE per inbox
+    const db0 = state.load();
+    const leadsByEmail = new Map(Object.values(db0.leads).map((l) => [l.email, l]));
+    const threadIds = new Set(Object.values(db0.leads).map((l) => l.threadId).filter(Boolean));
+    const since = new Date(Date.now() - 14 * 24 * 3600 * 1000);
+
+    // SPAM SWEEP: Titan's filter sometimes misfiles real replies — and Titan's IMAP MOVE is
+    // a silent no-op (resolves without moving), so matched mail is PROCESSED INLINE here:
+    // queued/handled like an INBOX reply, marked seen, moved only as best-effort cosmetics.
+    try {
+      const spamLock = await client.getMailboxLock('Spam');
+      try {
+        const spamUids = await client.search({ seen: false, since });
+        for (const uid of spamUids) {
+          const m = await client.fetchOne(String(uid), { uid: true, envelope: true, source: true });
+          const sEnv = m.envelope || {};
+          const sFrom = ((sEnv.from || [])[0] || {}).address || '';
+          const sRefs = [sEnv.inReplyTo, ...(sEnv.references || [])].filter(Boolean);
+          const sLeadByThread = Object.values(db0.leads).find((l) => l.threadId && sRefs.includes(l.threadId)) || null;
+          const sLead = leadsByEmail.get(sFrom.toLowerCase()) || sLeadByThread;
+          if (!sLeadByThread && !leadsByEmail.get(sFrom.toLowerCase())) continue;
+          const sSrc = m.source ? m.source.toString('utf8') : '';
+          const sKind = classify({ from: sFrom, subject: sEnv.subject || '', source: sSrc });
+          const sSnip = snippetOf(sSrc, 1200);
+          const sIsSendIt = SEND_IT_RE.test(sSnip);
+          console.log(`[watcher] recovered ${sFrom} from Spam (${sLeadByThread ? 'thread' : 'lead'} match, kind=${sKind}) — processed inline`);
+          if (sKind === 'reply' || sKind === 'referral') {
+            if (sLead) { sLead.stage = 'REPLIED'; sLead.repliedAt = new Date().toISOString(); state.save(); }
+            found.replies.push({ inbox: inbox.addr, from: sFrom, subject: sEnv.subject || '', snippet: sSnip.slice(0, 300) });
+            queue.push({
+              id: `${inbox.addr}:spam-${uid}`, inbox: inbox.addr, from: sFrom.toLowerCase(), subject: sEnv.subject || '',
+              snippet: sSnip, date: sEnv.date || new Date().toISOString(),
+              threadId: sRefs[0] || sEnv.messageId || null,
+              category: sKind === 'referral' ? 'referral' : (sIsSendIt ? 'sendit' : 'other'),
+              isSendIt: sIsSendIt, leadEmail: sFrom.toLowerCase(), knownLead: true,
+              lead: sLead ? { first: sLead.first, company: sLead.company, city: sLead.city, title: sLead.title } : null,
+            });
+            await alert(`📬 REPLY (recovered from Spam) from ${sLead ? sLead.first + ' ' + (sLead.company || '') : sFrom}${sIsSendIt ? ' — "SEND IT" 🎯' : ''}\nSubject: ${sEnv.subject || ''}\nSnippet: ${sSnip.slice(0, 300)}`);
+          } else if (sKind === 'optout') {
+            suppressLead(sFrom.toLowerCase(), 'optout');
+            found.optouts++;
+            await alert(`🚫 OPTOUT (recovered from Spam) from ${sFrom} — suppressed. Subject: ${(sEnv.subject || '').slice(0, 80)}`);
+          } else if (sKind === 'legal') {
+            suppressLead(sFrom.toLowerCase(), 'legal');
+            found.legals++;
+            await alert(`⚖️ LEGAL/ANGER (recovered from Spam) from ${sFrom} — suppressed, NO reply.`);
+          } else if (sKind === 'bounce' && sLead) {
+            found.bounces.push({ from: inbox.addr, victim: sFrom, subject: (sEnv.subject || '').slice(0, 80) });
+            suppressLead(sFrom, 'bounce');
+            const dbB = state.load();
+            dbB.bounces[state.todayKey()] = dbB.bounces[state.todayKey()] || { total: 0 };
+            dbB.bounces[state.todayKey()].total = (dbB.bounces[state.todayKey()].total || 0) + 1;
+            state.save();
+            await alert(`💥 BOUNCE (${inbox.addr}, from Spam): ${sFrom} — suppressed. Day bounce count: ${dbB.bounces[state.todayKey()].total}`);
+          }
+          // ooo → nothing
+          try { await client.messageMove(String(uid), 'INBOX', { uid: true }); } catch { /* cosmetic only */ }
+          await client.messageFlagsAdd(String(uid), ['\\Seen'], { uid: true }).catch(() => {});
+        }
+      } finally { spamLock.release(); }
+    } catch (e) { console.log('[watcher] spam sweep failed:', e.message); }
+
     const lock = await client.getMailboxLock('INBOX');
     try {
-      const since = new Date(Date.now() - 14 * 24 * 3600 * 1000);
       const processedUids = [];
       const junkUids = []; // non-lead mail → moved to Spam folder so the inbox stays clean
       for await (const msg of client.fetch({ seen: false, since }, { envelope: true, source: true })) {
@@ -98,8 +177,12 @@ async function pollInbox(inbox) {
 
         const kind = classify({ from, subject, source });
         const leadEmail = from.toLowerCase();
+        // lead by address, or by thread (client replying from a different account still
+        // references our original message-id → still a reply, still ours to handle)
+        const envRefs = [env.inReplyTo, ...(env.references || [])].filter(Boolean);
+        const leadByThread = Object.values(db0.leads).find((l) => l.threadId && envRefs.includes(l.threadId)) || null;
+        const lead = leadsByEmail.get(leadEmail) || leadByThread;
         const db = state.load();
-        const lead = Object.values(db.leads).find((l) => l.email === leadEmail);
 
         // Bounce NDRs arrive FROM mailer-daemon (never a lead) — handle BEFORE the spam wall.
         if (kind === 'bounce') {
