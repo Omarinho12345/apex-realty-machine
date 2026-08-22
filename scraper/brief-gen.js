@@ -89,6 +89,12 @@ function buildHtml(rec, prose, lead) {
   const tightBand = compPpsfs.length && (compSpread <= 10 || (ppsf && compSpread / ppsf < 0.15));
   const allDates = comps.length && comps.every(c => c.soldDate);
   const maxPpsf = Math.max(ppsf || 0, ...compPpsfs, 1);
+  // chart label: house number + street name ("1611 Cloverleaf") so same-street comps disambiguate
+  const streetLabel = (s) => {
+    const num = String(s || '').split(' ')[0] || '';
+    const name = stripHouseNumber(s).split(' ')[0] || '';
+    return /^\d+$/.test(num) ? `${num} ${name}` : (name || '?');
+  };
 
   // comps visual: range strip (tight band) or bar chart (wide spread)
   let compsVisual = '';
@@ -97,7 +103,7 @@ function buildHtml(rec, prose, lead) {
     compsVisual = `<p style="font-size:12pt;background:#f0f3f8;border:1px solid #d4dce8;padding:10px 14px;border-radius:4px">
       <strong>Comps:</strong> $${lo}–$${hi}/sqft · <strong>Subject:</strong> $${ppsf}/sqft as-is</p>`;
   } else if (comps.length) {
-    const rows = [{ label: 'Subject', v: ppsf || 0 }, ...comps.map(c => ({ label: stripHouseNumber(c.street).split(' ')[0] || '?', v: c.ppsf || 0 }))];
+    const rows = [{ label: 'Subject', v: ppsf || 0 }, ...comps.map(c => ({ label: streetLabel(c.street), v: c.ppsf || 0 }))];
     const bw = 440, bh = 180, pad = 28;
     compsVisual = `<svg viewBox="0 0 ${bw} ${bh}" xmlns="http://www.w3.org/2000/svg" style="width:100%;height:auto">
       ${rows.map((r, i) => {
@@ -112,10 +118,16 @@ function buildHtml(rec, prose, lead) {
   }
 
   const compRows = comps.map(c => `<tr><td>${c.street || '—'}</td><td>${fmt(c.price)}</td><td>${c.area ?? '—'}</td><td>$${c.ppsf ?? '—'}</td>${allDates ? `<td>${c.soldDate}</td>` : ''}</tr>`).join('');
+  const compLo = compPpsfs.length ? Math.min(...compPpsfs) : null;
+  const compHi = compPpsfs.length ? Math.max(...compPpsfs) : null;
+  const atFloor = ppsf != null && compLo != null && ppsf <= compLo + 1;
+  const takeaway = compPpsfs.length
+    ? `<strong>Takeaway:</strong> recent comps range $${compLo}–$${compHi}/sqft; ${atFloor ? `subject enters at the floor ($${ppsf}/sqft as-is)` : `subject at $${ppsf}/sqft as-is`}.`
+    : '';
   const compsSection = comps.length
     ? `<h2>Comparable Sales</h2>${compsVisual}
        <table><tr><th>Address</th><th>Sold</th><th>Sqft</th><th>$/sqft</th>${allDates ? '<th>Sale Date</th>' : ''}</tr>${compRows}</table>
-       <p style="font-size:11pt;color:#333"><strong>Takeaway:</strong> comps cluster at $${Math.min(...compPpsfs)}–$${Math.max(...compPpsfs)}/sqft vs subject at $${ppsf}/sqft as-is.</p>`
+       <p style="font-size:11pt;color:#333">${takeaway}</p>`
     : `<h2>Comparable Sales</h2><p>Comps unavailable for this property — figures omitted rather than estimated.</p>`;
 
   const photo = (u) => u ? `<img src="${u}" style="width:100%;height:auto;border-radius:4px"/>` : '';
@@ -231,11 +243,12 @@ function buildHtml(rec, prose, lead) {
 
 async function main() {
   const args = process.argv.slice(2);
-  let enrichedFile = null, proseFile = null, out = '.', lead = 'there';
+  let enrichedFile = null, proseFile = null, out = '.', lead = 'there', noOcr = false;
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--prose') proseFile = args[++i];
     else if (args[i] === '--out') out = args[++i];
     else if (args[i] === '--lead') lead = args[++i];
+    else if (args[i] === '--no-ocr') noOcr = true;
     else if (!enrichedFile) enrichedFile = args[i];
   }
   if (!enrichedFile) { console.error('usage: node brief-gen.js <enriched.json> [--prose prose.json] [--lead "Name"]'); process.exit(1); }
@@ -251,13 +264,40 @@ async function main() {
   if (rec.gapToZestimate != null && rec.rehabEstimate != null) rec.grossSpread = Math.max(0, rec.gapToZestimate - rec.rehabEstimate);
 
   // photos → base64 data URIs (local files next to the enriched json or ./enriched_photos)
+  // OCR GATE (§9.2): any photo containing legible text or diagrams (marketing renders,
+  // floor plans, watermarked composites) is dropped — caption metadata can't catch
+  // caption-less string-URL entries, OCR can. Windows.Media.Ocr via ocr-check.ps1.
   const photosDir = path.join(path.dirname(enrichedFile), 'enriched_photos');
   if (fs.existsSync(photosDir)) {
+    const { execFileSync } = require('child_process');
+    const ocrPs1 = path.join(__dirname, 'ocr-check.ps1');
     const files = fs.readdirSync(photosDir).filter(f => /\.jpe?g$/i.test(f)).sort();
-    rec.photos = files.map(f => {
+    const flagged = new Set();
+    if (!noOcr && fs.existsSync(ocrPs1)) {
+      // ONE powershell/WinRT session for all photos — per-photo sessions flake.
+      try {
+        const out = execFileSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ocrPs1, photosDir], { encoding: 'utf8', timeout: 300000 });
+        for (const line of out.split(/\r?\n/)) {
+          const m = line.match(/^OCRTAB\t(.+?)\t([\s\S]*)$/);
+          if (!m) continue;
+          const [, name, text] = m;
+          if (text && !text.startsWith('__OCR')) {
+            flagged.add(name);
+            console.log(`  ⚠ dropped photo ${name} (contains text/diagram): ${text.replace(/\s+/g, ' ').slice(0, 90)}`);
+          }
+        }
+      } catch (e) {
+        console.warn(`  ⚠ OCR gate failed (${String(e.message).slice(0, 60)}) — keeping all photos (fail-open)`);
+      }
+    }
+    const gated = [];
+    for (const f of files) {
+      if (flagged.has(f)) continue;
       const b = fs.readFileSync(path.join(photosDir, f));
-      return 'data:image/jpeg;base64,' + b.toString('base64');
-    });
+      gated.push('data:image/jpeg;base64,' + b.toString('base64'));
+    }
+    if (flagged.size) console.log(`  OCR gate: ${flagged.size} photo(s) dropped, ${gated.length} kept`);
+    rec.photos = gated;
   }
 
   const html = buildHtml(rec, prose, lead);
