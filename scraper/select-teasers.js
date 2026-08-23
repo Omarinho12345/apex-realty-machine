@@ -60,7 +60,13 @@ for (const c of candidates.slice(0, topN)) {
 if (write && candidates.length) {
   const best = candidates[0];
   const rehab = Math.max(5000, Math.round((best.sqft * 12) / 500) * 500);
-  const outDir = path.join(__dirname, '..', 'engine', 'teasers');
+  // prefer the live engine checkout over a legacy sibling folder
+  const os = require('os');
+  const outDirs = [
+    path.join(os.homedir(), 'apex-outreach-engine', 'teasers'),
+    path.join(__dirname, '..', 'engine', 'teasers'),
+  ];
+  const outDir = outDirs.find((p) => fs.existsSync(path.dirname(p))) || outDirs[0];
   fs.mkdirSync(outDir, { recursive: true });
   const slug = city.toLowerCase().replace(/[^a-z0-9]+/g, '-');
   const out = {
