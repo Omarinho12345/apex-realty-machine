@@ -94,7 +94,9 @@ async function sendDue() {
       console.log(`sent [${l.stage}/${SEQUENCE.length}] ${l.email} via ${inbox.addr}`);
       sent++;
       state.save();
-      await sleep(3000 + Math.random() * 360000); // stagger 3s–6min
+      // micro-jitter only: macro spacing comes from the 30-min cron cadence.
+      // (was 3s–6min — combined with the cron's 10-min script cap it truncated every batch)
+      await sleep(3000 + Math.random() * 87000); // stagger 3s–90s
     } catch (e) {
       console.error(`FAIL ${l.email}:`, e.message);
       state.logEvent(`send fail ${l.email}: ${e.message}`);
