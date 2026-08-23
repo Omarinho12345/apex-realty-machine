@@ -63,6 +63,17 @@ function engineStats() {
   let teasers = [];
   try { teasers = fs.readdirSync(path.join(ENGINE_DIR, 'teasers')).filter((f) => f.endsWith('.json')).map((f) => f.replace('.json', '')); } catch {}
 
+  // send volume (campaign emails 1-4 + brief deliveries)
+  const dayKey = new Date().toISOString().slice(0, 10);
+  let sentTotal = 0, sentToday = 0;
+  const byDay = {};
+  for (const [d, n] of Object.entries(db.domainCounts || {})) {
+    sentTotal += n || 0;
+    byDay[d] = n || 0;
+    if (d === dayKey) sentToday = n || 0;
+  }
+  const inboxToday = (db.inboxCounts || {})[dayKey] || {};
+
   return {
     leadsTotal: leads.length,
     suppressed: (db.suppressed || []).length,
@@ -71,6 +82,7 @@ function engineStats() {
     queuePending: queueItems.length,
     draftsPending, draftsSent,
     teasers,
+    sentTotal, sentToday, byDay, inboxToday,
   };
 }
 
@@ -126,6 +138,14 @@ const PAGE = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Apex Missi
     <table id="deliv"></table>
     <div id="healthnote" style="margin-top:10px"></div>
   </div>
+  <div class="card"><h2>Send Volume</h2>
+    <div style="display:flex;gap:28px;margin-bottom:6px">
+      <div><div class="big" id="sentToday">—</div><div class="dim">sent today (campaign)</div></div>
+      <div><div class="big" id="sentTotal">—</div><div class="dim">all-time campaign sends</div></div>
+    </div>
+    <div style="margin:10px 0 4px"><span class="dim">inbox usage today (cap 25 each at full ramp)</span><div id="inboxes"></div></div>
+    <div style="margin-top:10px"><span class="dim">last 7 days</span><table id="byday"></table></div>
+  </div>
 </div>
 <script>
 async function tick() {
@@ -171,6 +191,21 @@ async function tick() {
     const okRate = rate < 3;
     document.getElementById('healthnote').innerHTML =
       '<span class="pill '+(okRate?'ok':'bad')+'">'+rate.toFixed(1)+'% bounce rate'+(okRate?' · guardrail OK':' · OVER 3% — pacing will back off')+'</span>';
+
+    // send volume
+    document.getElementById('sentToday').textContent = s.engine.sentToday;
+    document.getElementById('sentTotal').textContent = s.engine.sentTotal;
+    const inb = s.engine.inboxToday || {};
+    const keys = Object.keys(inb);
+    document.getElementById('inboxes').innerHTML = keys.length ? keys.map(k => {
+      const n = inb[k] || 0, pctW = Math.min(100, (n/25)*100);
+      const color = n >= 25 ? '#f85149' : '#58a6ff';
+      return '<div style="margin:5px 0"><div class="row" style="font-size:12.5px"><span>'+k.split('@')[0]+'@</span><span>'+n+'/25</span></div>'
+        + '<div class="bar"><i style="width:'+pctW+'%;background:'+color+'"></i></div></div>';
+    }).join('') : '<div class="dim">no sends today yet</div>';
+    const days = Object.entries(s.engine.byDay || {}).sort((a,b)=>a[0].localeCompare(b[0])).slice(-7);
+    document.getElementById('byday').innerHTML = days.length ? days.map(([d,n]) =>
+      '<tr><td>'+d+'</td><td>'+n+'</td></tr>').join('') : '<tr><td class="dim">—</td><td>—</td></tr>';
   } catch(e) { document.getElementById('upd').textContent = 'fetch failed: ' + e.message; }
 }
 tick(); setInterval(tick, 3000);
