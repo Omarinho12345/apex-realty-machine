@@ -41,7 +41,7 @@ function engineStats() {
   const byCity = {}, byStage = {};
   for (const l of leads) {
     const c = l.city || 'unknown'; byCity[c] = (byCity[c] || 0) + 1;
-    const st = l.stage != null ? `email ${l.stage}` : String(l.stage || 'imported');
+    const st = String(l.stage ?? 'fresh');
     byStage[st] = (byStage[st] || 0) + 1;
   }
   let bouncesTotal = 0;
@@ -127,6 +127,7 @@ const PAGE = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Apex Missi
   <div class="card" id="c-scraper"><h2>Scraper</h2><div id="scrapers">—</div></div>
   <div class="card"><h2>Lead Pool</h2>
     <div class="big" id="leads">—</div><div class="dim">verified leads in machine</div>
+    <div style="margin-top:8px" id="funnel"></div>
     <div style="margin-top:12px"><span class="dim">by city</span><div id="cities">—</div></div>
     <div style="margin-top:10px"><span class="dim">teaser coverage</span><div id="teasers">—</div></div>
   </div>
@@ -171,6 +172,16 @@ async function tick() {
     document.getElementById('leads').textContent = s.engine.leadsTotal.toLocaleString();
     const cities = Object.entries(s.engine.byCity).sort((a,b)=>b[1]-a[1]);
     document.getElementById('cities').innerHTML = cities.slice(0,6).map(([c,n])=>'<span class="pill">'+c+': '+n+'</span>').join('');
+    // funnel state: fresh / in sequence / replied
+    const st = s.engine.byStage || {};
+    const num = (k) => st[k] || 0;
+    const fresh = num('0') + num('undefined') + num('null');
+    const inSeq = num('1') + num('2') + num('3');
+    const replied = num('REPLIED') + num('REPLIED_TO') + num('brief_sent') + num('negotiating');
+    document.getElementById('funnel').innerHTML =
+      '<span class="pill acc">fresh: '+fresh+'</span>' +
+      '<span class="pill">in sequence: '+inSeq+'</span>' +
+      '<span class="pill ok">replied: '+replied+'</span>';
     const t = s.engine.teasers;
     document.getElementById('teasers').innerHTML = t.length ? t.map(x=>'<span class="pill ok">'+x+'</span>').join('') : '<span class="pill warn">none</span>';
 
